@@ -3,7 +3,7 @@ import { saveStockCapture } from '../models/stockModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import { parseAbbreviatedNumber } from '../utils/formatters.js';
 import { findChromeExecutable } from './browserService.js';
-import { applyCookies, ensurePageAuthenticated } from './authCookieService.js';
+import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
 
 /**
@@ -339,7 +339,7 @@ export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 
       console.log(`🌐 [Stream Tab] Membuka ${symbol}: ${url}`);
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 35000 });
 
-      if (page.url().includes('/login')) {
+      if (isAuthFlowUrl(page.url())) {
         await ensurePageAuthenticated(page, url);
       }
 

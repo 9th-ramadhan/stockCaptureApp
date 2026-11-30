@@ -1,7 +1,7 @@
 import puppeteer from 'puppeteer';
 import { saveStockCapture } from '../models/stockModel.js';
 import { parseAbbreviatedNumber, parseTradeDate } from '../utils/formatters.js';
-import { applyCookies, ensurePageAuthenticated } from './authCookieService.js';
+import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
 import { getWatchlistSymbols } from './orderbookScraperService.js';
 
 /**
@@ -20,8 +20,8 @@ export async function extractBrokerSummaryOnly(page, symbol) {
     timeout: 30000,
   });
 
-  // Jika terdeteksi dialihkan ke form login (cookies kedaluwarsa)
-  if (page.url().includes('/login')) {
+  // Jika terdeteksi dialihkan ke form login / OTP (cookies kedaluwarsa)
+  if (isAuthFlowUrl(page.url())) {
     await ensurePageAuthenticated(page, url);
   }
 
@@ -30,7 +30,7 @@ export async function extractBrokerSummaryOnly(page, symbol) {
     await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
   } catch {
     const currentUrl = page.url();
-    if (currentUrl.includes('/login')) {
+    if (isAuthFlowUrl(currentUrl)) {
       await ensurePageAuthenticated(page, url);
       await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
     }
