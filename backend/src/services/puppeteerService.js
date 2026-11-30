@@ -33,6 +33,7 @@ export {
 // 2. Re-export Browser & Autentikasi / Cookies
 export {
   findChromeExecutable,
+  buildBrowserArgs,
 } from './browserService.js';
 
 export {
@@ -44,6 +45,7 @@ export {
   isAuthFlowUrl,
   hasValidAuthenticatedCookies,
   hasVisibleLoginOrOtpPrompt,
+  inspectPageSessionState,
   isPageSessionReady,
   waitForLoginCompletion,
   promptManualLoginAndRefreshCookies,
@@ -80,6 +82,7 @@ export {
 // Internal imports untuk alur kerja legacy
 import { parseAbbreviatedNumber, randomDelay } from '../utils/formatters.js';
 import { applyCookies } from './authCookieService.js';
+import { buildBrowserArgs } from './browserService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
 import { extractBrokerSummaryOnly } from './brokerSummaryScraperService.js';
 
@@ -137,7 +140,7 @@ export async function captureWatchlistWorkflow({
   try {
     browser = await puppeteer.launch({
       headless: headless ? 'new' : false,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--window-size=1920,1080'],
+      args: buildBrowserArgs(['--window-size=1920,1080']),
     });
 
     const page = await browser.newPage();
@@ -208,7 +211,7 @@ export async function captureSingleStock(stockCode, headless = true) {
   try {
     browser = await puppeteer.launch({
       headless: headless ? 'new' : false,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--window-size=1920,1080'],
+      args: buildBrowserArgs(['--window-size=1920,1080']),
     });
     const page = await browser.newPage();
     await page.setViewport({ width: 1920, height: 1080 });

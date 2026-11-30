@@ -212,7 +212,7 @@ describe('AuthCookieTest (Unit)', () => {
         settleDelayMs: 5,
       });
 
-      assert.strictEqual(completed, true);
+      assert.ok(completed, 'waitForLoginCompletion harus mengembalikan page (truthy) saat login selesai');
       assert.strictEqual(step, 5);
     });
 
@@ -270,7 +270,7 @@ describe('AuthCookieTest (Unit)', () => {
         settleDelayMs: 5,
       });
 
-      assert.strictEqual(completed, true);
+      assert.ok(completed, 'waitForLoginCompletion harus mengembalikan page (truthy) saat login selesai');
       assert.strictEqual(idx, 5);
     });
   });

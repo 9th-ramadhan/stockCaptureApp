@@ -2,6 +2,7 @@ import puppeteer from 'puppeteer';
 import { saveStockCapture } from '../models/stockModel.js';
 import { parseAbbreviatedNumber, parseTradeDate } from '../utils/formatters.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
+import { buildBrowserArgs } from './browserService.js';
 import { getWatchlistSymbols } from './orderbookScraperService.js';
 
 /**
@@ -271,7 +272,7 @@ export async function captureBrokerSummaryOnly(symbols = [], { headless = true, 
     console.log(`🚀 [Mode 1] Memulai capture Broker Summary harian (headless: ${headless})...`);
     browser = await puppeteer.launch({
       headless: headless ? 'new' : false,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--window-size=1920,1080'],
+      args: buildBrowserArgs(['--window-size=1920,1080']),
     });
 
     const page = await browser.newPage();

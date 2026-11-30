@@ -2,6 +2,20 @@ import fsSync from 'fs';
 import path from 'path';
 
 /**
+ * Menghasilkan argumen launch Chromium/Chrome yang sesuai sistem operasi.
+ * Flag sandbox Linux (--no-sandbox, --disable-setuid-sandbox) hanya dipasang di Linux
+ * agar Chrome di Windows tidak memunculkan banner peringatan unsupported command-line flag.
+ *
+ * @param {Array<string>} [extraArgs=[]]
+ * @returns {Array<string>}
+ */
+export function buildBrowserArgs(extraArgs = []) {
+  const platformArgs =
+    process.platform === 'linux' ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] : [];
+  return [...platformArgs, ...extraArgs];
+}
+
+/**
  * Deteksi path Google Chrome reguler di sistem pengguna (Windows/Linux/Mac)
  * Menggunakan Chrome asli sistem untuk kestabilan dan bypass proteksi automasi
  * @returns {string|undefined}

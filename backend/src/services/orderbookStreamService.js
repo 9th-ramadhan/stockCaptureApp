@@ -2,7 +2,7 @@ import puppeteer from 'puppeteer';
 import { saveStockCapture } from '../models/stockModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import { parseAbbreviatedNumber } from '../utils/formatters.js';
-import { findChromeExecutable } from './browserService.js';
+import { findChromeExecutable, buildBrowserArgs } from './browserService.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
 
@@ -254,13 +254,10 @@ export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 
   const browser = await puppeteer.launch({
     headless: headless ? 'new' : false,
     executablePath: realChromePath || undefined,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
+    args: buildBrowserArgs([
       '--disable-accelerated-2d-canvas',
       '--window-size=1600,900',
-    ],
+    ]),
   });
 
   streamingState.browser = browser;

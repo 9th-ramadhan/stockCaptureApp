@@ -3,7 +3,7 @@ import fs from 'fs/promises';
 import fsSync from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { findChromeExecutable } from './browserService.js';
+import { findChromeExecutable, buildBrowserArgs } from './browserService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -228,8 +228,11 @@ export function hasValidAuthenticatedCookies(cookies, nowMs = Date.now()) {
       return false;
     }
 
-    if (!user || (!user.id && !user.username)) {
-      return false;
+    if (user !== undefined && user !== null && typeof user === 'object') {
+      const hasIdentity = Boolean(user.id || user.user_id || user.username || user.email);
+      if (!hasIdentity && Object.keys(user).length === 0) {
+        return false;
+      }
     }
 
     const expiredAtMs = parseExpiredAtMs(state?.access?.expired_at);
@@ -264,16 +267,23 @@ export async function hasVisibleLoginOrOtpPrompt(page) {
 
     const hasVisibleElement = (el) => {
       if (!el) return false;
+      if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
       const style = window.getComputedStyle(el);
       if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
         return false;
       }
       const rect = el.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
+      return rect.width > 1 && rect.height > 1;
+    };
+
+    const isVisibleAuthInput = (el) => {
+      if (!hasVisibleElement(el)) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width >= 16 && rect.height >= 16;
     };
 
     const passwordInputs = Array.from(document.querySelectorAll('input[type="password"]'));
-    if (passwordInputs.some(hasVisibleElement)) {
+    if (passwordInputs.some(isVisibleAuthInput)) {
       return true;
     }
 
@@ -282,28 +292,67 @@ export async function hasVisibleLoginOrOtpPrompt(page) {
         'input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[placeholder*="otp" i], input[aria-label*="otp" i], input[name*="verification" i], input[id*="verification" i]'
       )
     );
-    if (otpInputs.some(hasVisibleElement)) {
+    if (otpInputs.some(isVisibleAuthInput)) {
       return true;
     }
 
-    const singleCharInputs = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(hasVisibleElement);
+    const singleCharInputs = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(isVisibleAuthInput);
     if (singleCharInputs.length >= 4) {
       return true;
     }
 
-    const otpTextPattern =
-      /(kode\s*otp|masukkan\s*(kode\s*)?otp|verifikasi\s*otp|otp\s*code|enter\s*(the\s*)?otp|one[- ]time\s*password|two[- ]factor|2fa|authenticator\s*code|kode\s*verifikasi|verification\s*code|masukkan\s*kode\s*verifikasi|verifikasi\s*2\s*langkah|2-step\s*verification)/i;
-    const promptContainers = Array.from(document.querySelectorAll('[role="dialog"], .ant-modal, form, h1, h2, h3, h4'));
-    for (const container of promptContainers) {
-      if (!hasVisibleElement(container)) continue;
-      const text = (container.innerText || container.textContent || '').trim();
-      if (text && otpTextPattern.test(text)) {
-        return true;
+    const visibleAuthTextInputs = Array.from(
+      document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="search"])')
+    ).filter(isVisibleAuthInput);
+
+    if (visibleAuthTextInputs.length > 0) {
+      const otpTextPattern =
+        /(kode\s*otp|masukkan\s*(kode\s*)?otp|verifikasi\s*otp|otp\s*code|enter\s*(the\s*)?otp|one[- ]time\s*password|two[- ]factor|2fa|authenticator\s*code|kode\s*verifikasi|verification\s*code|masukkan\s*kode\s*verifikasi|verifikasi\s*2\s*langkah|2-step\s*verification)/i;
+      const promptContainers = Array.from(document.querySelectorAll('[role="dialog"], .ant-modal, form, h1, h2, h3, h4'));
+      for (const container of promptContainers) {
+        if (!hasVisibleElement(container)) continue;
+        // Jika container adalah dialog/form, pastikan container memang memuat input (bukan banner/feed biasa)
+        if (container.matches('[role="dialog"], .ant-modal, form')) {
+          const hasInputInside = Array.from(
+            container.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="search"])')
+          ).some(isVisibleAuthInput);
+          if (!hasInputInside) continue;
+        }
+        const text = (container.innerText || container.textContent || '').trim();
+        if (text && text.length <= 1500 && otpTextPattern.test(text)) {
+          return true;
+        }
       }
     }
 
     return false;
   });
+}
+
+/**
+ * Mendiagnosis kesiapan sesi login pada sebuah page secara terperinci.
+ *
+ * @param {import('puppeteer').Page} page
+ * @returns {Promise<{ready: boolean, reason: string, url: string}>}
+ */
+export async function inspectPageSessionState(page) {
+  const currentUrl = page.url();
+  if (isAuthFlowUrl(currentUrl)) {
+    return { ready: false, reason: `url_auth_flow (${currentUrl})`, url: currentUrl };
+  }
+
+  const currentCookies = await page.cookies();
+  if (!hasValidAuthenticatedCookies(currentCookies)) {
+    const cookieNames = currentCookies.map((c) => c.name).join(', ') || 'kosong';
+    return { ready: false, reason: `cookies_belum_valid (${cookieNames})`, url: currentUrl };
+  }
+
+  const hasPrompt = await hasVisibleLoginOrOtpPrompt(page);
+  if (hasPrompt) {
+    return { ready: false, reason: 'prompt_login_atau_otp_terlihat', url: currentUrl };
+  }
+
+  return { ready: true, reason: 'ready', url: currentUrl };
 }
 
 /**
@@ -314,22 +363,45 @@ export async function hasVisibleLoginOrOtpPrompt(page) {
  * @returns {Promise<boolean>}
  */
 export async function isPageSessionReady(page) {
-  const currentUrl = page.url();
-  if (isAuthFlowUrl(currentUrl)) {
-    return false;
+  const state = await inspectPageSessionState(page);
+  return state.ready;
+}
+
+/**
+ * Mencari page yang siap dari page utama atau tab lain yang dibuka di browser yang sama.
+ *
+ * @param {import('puppeteer').Page} primaryPage
+ * @param {import('puppeteer').Browser|null} browser
+ * @returns {Promise<{ready: boolean, page: import('puppeteer').Page, reason: string}>}
+ */
+async function findReadySessionPage(primaryPage, browser = null) {
+  const candidates = [primaryPage];
+  if (browser && typeof browser.pages === 'function') {
+    try {
+      const allPages = await browser.pages();
+      for (const p of allPages) {
+        if (p && p !== primaryPage && (typeof p.isClosed !== 'function' || !p.isClosed())) {
+          candidates.push(p);
+        }
+      }
+    } catch {
+      // Abaikan jika gagal membaca daftar tab
+    }
   }
 
-  const currentCookies = await page.cookies();
-  if (!hasValidAuthenticatedCookies(currentCookies)) {
-    return false;
+  let primaryReason = 'belum_siap';
+  for (const candidate of candidates) {
+    if (!candidate || (typeof candidate.isClosed === 'function' && candidate.isClosed())) continue;
+    const status = await inspectPageSessionState(candidate);
+    if (status.ready) {
+      return { ready: true, page: candidate, reason: status.reason };
+    }
+    if (candidate === primaryPage) {
+      primaryReason = status.reason;
+    }
   }
 
-  const hasPrompt = await hasVisibleLoginOrOtpPrompt(page);
-  if (hasPrompt) {
-    return false;
-  }
-
-  return true;
+  return { ready: false, page: primaryPage, reason: primaryReason };
 }
 
 /**
@@ -342,13 +414,14 @@ export async function isPageSessionReady(page) {
  * @param {number} [options.timeoutMs=300000]
  * @param {number} [options.pollIntervalMs=1500]
  * @param {number} [options.settleDelayMs=1500]
- * @returns {Promise<boolean>}
+ * @returns {Promise<boolean|import('puppeteer').Page>} mengembalikan page siap (truthy) saat login selesai, atau false jika timeout
  */
 export async function waitForLoginCompletion(
   page,
   { browser = null, timeoutMs = 300000, pollIntervalMs = 1500, settleDelayMs = 1500 } = {}
 ) {
   const startTime = Date.now();
+  let lastLoggedReason = null;
 
   while (Date.now() - startTime < timeoutMs) {
     if ((browser && browser.connected === false) || (typeof page.isClosed === 'function' && page.isClosed())) {
@@ -356,20 +429,24 @@ export async function waitForLoginCompletion(
     }
 
     try {
-      const ready = await isPageSessionReady(page);
-      if (ready) {
+      const check = await findReadySessionPage(page, browser);
+      if (check.ready) {
         console.log('🎯 Indikasi login selesai terdeteksi! Memverifikasi stabilitas sesi & memastikan tidak ada prompt OTP...');
         await new Promise((r) => setTimeout(r, settleDelayMs));
 
-        if ((browser && browser.connected === false) || (typeof page.isClosed === 'function' && page.isClosed())) {
+        if ((browser && browser.connected === false) || (typeof check.page.isClosed === 'function' && check.page.isClosed())) {
           throw new Error('Jendela browser login ditutup sebelum proses login selesai.');
         }
 
-        const stillReady = await isPageSessionReady(page);
-        if (stillReady) {
-          return true;
+        const recheck = await inspectPageSessionState(check.page);
+        if (recheck.ready) {
+          return check.page;
         }
-        console.log('⏳ Sesi belum stabil atau dialihkan ke verifikasi lanjutan (mis. OTP), terus menunggu...');
+        lastLoggedReason = recheck.reason;
+        console.log(`⏳ Sesi belum stabil (${recheck.reason}), terus menunggu...`);
+      } else if (check.reason !== lastLoggedReason) {
+        lastLoggedReason = check.reason;
+        console.log(`⏳ Menunggu penyelesaian login (${check.reason})...`);
       }
     } catch (err) {
       const msg = err?.message || '';
@@ -489,12 +566,10 @@ export async function saveLoginSession(outputPath = null, timeoutMs = 300000) {
     defaultViewport: null,
     executablePath: realChromePath || undefined,
     ignoreDefaultArgs: ['--enable-automation'],
-    args: [
+    args: buildBrowserArgs([
       '--start-maximized',
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
       '--disable-blink-features=AutomationControlled',
-    ],
+    ]),
   });
 
   try {
@@ -506,19 +581,20 @@ export async function saveLoginSession(outputPath = null, timeoutMs = 300000) {
     });
 
     console.log(`🔗 Membuka halaman login: https://stockbit.com/login`);
-    await page.goto('https://stockbit.com/login', { waitUntil: 'networkidle2', timeout: 60000 });
+    await page.goto('https://stockbit.com/login', { waitUntil: 'domcontentloaded', timeout: 60000 });
 
     console.log('⏳ Menunggu login manual di jendela browser yang terbuka (termasuk verifikasi OTP jika diminta)...');
     console.log('   Sistem hanya akan menutup browser setelah sesi token auth valid dan tidak ada prompt OTP.');
 
-    const loggedIn = await waitForLoginCompletion(page, { browser, timeoutMs });
+    const readyPage = await waitForLoginCompletion(page, { browser, timeoutMs });
 
-    if (!loggedIn) {
+    if (!readyPage) {
       throw new Error('Waktu tunggu login habis atau pengguna belum menyelesaikan login.');
     }
 
     console.log('🎉 Login berhasil terdeteksi! Mengambil dan menyalin seluruh cookies sesi...');
-    const cookies = await page.cookies();
+    const targetCookiePage = typeof readyPage === 'object' && typeof readyPage.cookies === 'function' ? readyPage : page;
+    const cookies = await targetCookiePage.cookies();
 
     // 1. Simpan ke targetPath (backend/cookies.json)
     await fs.writeFile(targetPath, JSON.stringify(cookies, null, 2), 'utf-8');

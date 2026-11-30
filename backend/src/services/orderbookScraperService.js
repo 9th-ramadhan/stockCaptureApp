@@ -3,6 +3,7 @@ import { saveStockCapture } from '../models/stockModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import { parseAbbreviatedNumber, randomDelay } from '../utils/formatters.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
+import { buildBrowserArgs } from './browserService.js';
 
 /**
  * Ekstraksi daftar kode emiten dari tabel Watchlist Stockbit
@@ -269,7 +270,7 @@ export async function captureOrderbookSnapshotOnly(symbols = [], { headless = tr
     console.log(`🚀 [Orderbook Fallback Snapshot] Memulai capture Orderbook terakhir (headless: ${headless})...`);
     browser = await puppeteer.launch({
       headless: headless ? 'new' : false,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--window-size=1920,1080'],
+      args: buildBrowserArgs(['--window-size=1920,1080']),
     });
 
     const page = await browser.newPage();
