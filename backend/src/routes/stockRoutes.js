@@ -5,6 +5,7 @@ import {
   handleStartOrderbookStream,
   handleStopOrderbookStream,
   handleGetStreamStatus,
+  handleStreamOrderbookLive,
   handleFinalizeOrderbookStaging,
   handleGetOrderbookSummaries,
   handleCaptureWatchlist,
@@ -27,6 +28,9 @@ router.post('/stream/orderbook/stop', handleStopOrderbookStream);
 
 // Mengambil status aktivitas streaming real-time Orderbook
 router.get('/stream/orderbook/status', handleGetStreamStatus);
+
+// Server-Sent Events (SSE) live push Orderbook & status flush DB
+router.get('/stream/orderbook/live', handleStreamOrderbookLive);
 
 // Eksekusi snapshot Orderbook terakhir (Fallback di luar jam bursa / On-Demand)
 router.post('/stream/orderbook/snapshot', handleCaptureOrderbook);

@@ -7,6 +7,8 @@ import {
   startRealtimeOrderbookStream,
   stopRealtimeOrderbookStream,
   getRealtimeOrderbookStatus,
+  orderbookEvents,
+  getLiveOrderbookSnapshot,
   validateAndResolveDateRange,
 } from '../services/puppeteerService.js';
 import {
@@ -218,6 +220,61 @@ export function handleGetStreamStatus(req, res, next) {
 }
 
 /**
+ * Controller: Server-Sent Events (SSE) untuk live streaming Orderbook & status flush DB
+ * GET /api/stream/orderbook/live
+ */
+export function handleStreamOrderbookLive(req, res) {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') {
+    res.flushHeaders();
+  }
+
+  const sendEvent = (eventName, payload) => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  // Kirim snapshot awal seluruh emiten yang ada di latestOrderbookMap
+  sendEvent('snapshot', getLiveOrderbookSnapshot());
+
+  const onOrderbookUpdate = (payload) => sendEvent('orderbook_update', payload);
+  const onFlushComplete = (payload) => sendEvent('flush_complete', payload);
+  const onStreamStatus = (payload) => sendEvent('stream_status', payload);
+
+  orderbookEvents.on('orderbook_update', onOrderbookUpdate);
+  orderbookEvents.on('flush_complete', onFlushComplete);
+  orderbookEvents.on('stream_status', onStreamStatus);
+
+  const heartbeatTimer = setInterval(() => {
+    if (!res.writableEnded && !res.destroyed) {
+      res.write(': heartbeat\n\n');
+    }
+  }, 25000);
+  if (typeof heartbeatTimer.unref === 'function') {
+    heartbeatTimer.unref();
+  }
+
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeatTimer);
+    orderbookEvents.off('orderbook_update', onOrderbookUpdate);
+    orderbookEvents.off('flush_complete', onFlushComplete);
+    orderbookEvents.off('stream_status', onStreamStatus);
+    if (!res.writableEnded) {
+      res.end();
+    }
+  };
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+}
+
+/**
  * Controller: Menjalankan scraping watchlist dan menyimpan data ke MySQL (Kompatibilitas lama)
  * POST /api/capture/watchlist
  */
@@ -288,12 +345,13 @@ export async function handleCaptureSymbol(req, res, next) {
  */
 export async function handleGetSessions(req, res, next) {
   try {
-    const { limit = 20, offset = 0, stockCode = null } = req.query;
+    const { limit = 20, offset = 0, stockCode = null, captureType = null } = req.query;
 
     const sessions = await getSessions({
       limit: Number(limit) || 20,
       offset: Number(offset) || 0,
       stockCode: stockCode ? String(stockCode).trim().toUpperCase() : null,
+      captureType: captureType ? String(captureType).trim().toUpperCase() : null,
     });
 
     return res.status(200).json({

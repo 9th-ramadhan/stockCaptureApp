@@ -230,15 +230,24 @@ export const saveCaptureData = saveStockCapture;
  * @param {number} [options.limit=20] - Jumlah baris maksimal
  * @param {number} [options.offset=0] - Offset pagination
  * @param {string} [options.stockCode] - Filter kode emiten tertentu
+ * @param {string} [options.captureType] - Filter tipe capture ('ORDERBOOK' | 'BROKSUM' | 'BOTH')
  */
-export async function getSessions({ limit = 20, offset = 0, stockCode = null } = {}) {
+export async function getSessions({ limit = 20, offset = 0, stockCode = null, captureType = null } = {}) {
   const params = [];
-  let whereClause = '';
+  const conditions = [];
 
   if (stockCode) {
-    whereClause = 'WHERE s.stock_code = ?';
+    conditions.push('s.stock_code = ?');
     params.push(stockCode.toUpperCase().trim());
   }
+
+  const validCaptureTypes = ['ORDERBOOK', 'BROKSUM', 'BOTH'];
+  if (captureType && validCaptureTypes.includes(String(captureType).toUpperCase().trim())) {
+    conditions.push('s.capture_type = ?');
+    params.push(String(captureType).toUpperCase().trim());
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
   params.push(Number(limit), Number(offset));
 
