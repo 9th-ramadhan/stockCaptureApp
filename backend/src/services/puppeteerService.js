@@ -26,6 +26,9 @@ export {
 
 export {
   getMarketSession,
+  getWitaDateString,
+  generateTradingDates,
+  validateAndResolveDateRange,
 } from '../utils/marketScheduleHelper.js';
 
 // 2. Re-export Browser & Autentikasi / Cookies
@@ -78,6 +81,9 @@ export {
 
 // 4. Re-export Scraper Broker Summary
 export {
+  parseBroksumApiResponse,
+  openSymbolPageForBroksum,
+  extractBrokerSummaryForDate,
   extractBrokerSummaryOnly,
   captureBrokerSummaryOnly,
 } from './brokerSummaryScraperService.js';

@@ -76,6 +76,61 @@ export function isPastClosingTime(date = new Date()) {
 }
 
 /**
+ * Mem-parsing argumen CLI untuk runner Broker Summary historis.
+ * Mendukung: --start=YYYY-MM-DD, --startDate=YYYY-MM-DD, --end=YYYY-MM-DD, --endDate=YYYY-MM-DD,
+ * --symbols=BBCA,BBRI, --limit=10
+ *
+ * @param {Array<string>} [argv=process.argv.slice(2)]
+ * @returns {{ startDate: string|null, endDate: string|null, symbols: Array<string>, limit: number|null }}
+ */
+export function parseBroksumCliArgs(argv = process.argv.slice(2)) {
+  let startDate = null;
+  let endDate = null;
+  let symbols = [];
+  let limit = null;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i] || '').trim();
+    if (!arg) continue;
+
+    let key = '';
+    let val = '';
+    const eqIdx = arg.indexOf('=');
+    if (eqIdx !== -1) {
+      key = arg.slice(0, eqIdx);
+      val = arg.slice(eqIdx + 1);
+    } else if (arg.startsWith('--') && i + 1 < argv.length && !String(argv[i + 1]).startsWith('--')) {
+      key = arg;
+      val = String(argv[++i]);
+    } else {
+      continue;
+    }
+
+    const normalizedKey = key.replace(/^--/, '').toLowerCase();
+    const cleanedVal = val.trim();
+    if (!cleanedVal) continue;
+
+    if (normalizedKey === 'start' || normalizedKey === 'startdate') {
+      startDate = cleanedVal;
+    } else if (normalizedKey === 'end' || normalizedKey === 'enddate') {
+      endDate = cleanedVal;
+    } else if (normalizedKey === 'symbols' || normalizedKey === 'symbol') {
+      symbols = cleanedVal
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+    } else if (normalizedKey === 'limit') {
+      const parsed = Number(cleanedVal);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        limit = Math.floor(parsed);
+      }
+    }
+  }
+
+  return { startDate, endDate, symbols, limit };
+}
+
+/**
  * Memformat ringkasan hasil eksekusi batch menggunakan waktu wall-clock end-to-end
  * (awal operasi hingga seluruh operasi selesai, bukan penjumlahan waktu tiap worker).
  *
@@ -90,6 +145,7 @@ export function formatBatchExecutionSummary(result, { wallClockSeconds = null } 
   }
   const total = result.totalProcessed ?? 0;
   const success = result.successCount ?? 0;
+  const skipped = result.skippedCount ?? 0;
   const failed = result.failedCount ?? 0;
   const tabs = result.concurrencyUsed ?? 1;
   const effectiveTotalSeconds = typeof wallClockSeconds === 'number' ? wallClockSeconds : result.durationSeconds;
@@ -102,15 +158,18 @@ export function formatBatchExecutionSummary(result, { wallClockSeconds = null } 
       ? `${result.avgDurationPerSymbolSeconds.toFixed(2)}s/emiten`
       : null;
 
+  const skippedPart = skipped > 0 ? `, Dilewati: ${skipped}` : '';
+  const countPart = `Total: ${total}, Sukses: ${success}${skippedPart}, Gagal: ${failed}`;
+
   if (typeof result.setupDurationSeconds === 'number' && typeof result.parallelDurationSeconds === 'number') {
     const setupStr = `${result.setupDurationSeconds.toFixed(2)}s`;
     const parallelStr = `${result.parallelDurationSeconds.toFixed(2)}s`;
     const avgPart = avgStr ? `, Efektif: ${avgStr}` : '';
-    return `Total: ${total}, Sukses: ${success}, Gagal: ${failed} | Tab Paralel: ${tabs} | Waktu Total: ${durationStr} (Setup: ${setupStr}, Paralel: ${parallelStr}${avgPart})`;
+    return `${countPart} | Tab Paralel: ${tabs} | Waktu Total: ${durationStr} (Setup: ${setupStr}, Paralel: ${parallelStr}${avgPart})`;
   }
 
   const fallbackAvg = avgStr ? `, rata-rata ${avgStr}` : '';
-  return `Total: ${total}, Sukses: ${success}, Gagal: ${failed} | Tab Paralel: ${tabs} | Waktu Total: ${durationStr}${fallbackAvg}`;
+  return `${countPart} | Tab Paralel: ${tabs} | Waktu Total: ${durationStr}${fallbackAvg}`;
 }
 
 /**

@@ -1,6 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { isPastClosingTime, formatBatchExecutionSummary } from '../../src/scripts/runnerHelper.js';
+import {
+  isPastClosingTime,
+  formatBatchExecutionSummary,
+  parseBroksumCliArgs,
+} from '../../src/scripts/runnerHelper.js';
 
 describe('RunnerHelperTest (Unit)', () => {
   it('harus mendeteksi di luar jam trading pada akhir pekan (Sabtu & Minggu)', () => {
@@ -61,5 +65,20 @@ describe('RunnerHelperTest (Unit)', () => {
     assert.match(summary, /Setup: 6\.20s/);
     assert.match(summary, /Paralel: 5\.40s/);
     assert.match(summary, /Efektif: 2\.90s\/emiten/);
+  });
+
+  it('parseBroksumCliArgs harus mem-parsing argumen --start, --end, --symbols, dan --limit', () => {
+    const parsed = parseBroksumCliArgs([
+      '--start=2026-11-24',
+      '--end=2026-11-28',
+      '--symbols=bbca, bbri ,tlkm',
+      '--limit=5',
+    ]);
+    assert.deepStrictEqual(parsed, {
+      startDate: '2026-11-24',
+      endDate: '2026-11-28',
+      symbols: ['BBCA', 'BBRI', 'TLKM'],
+      limit: 5,
+    });
   });
 });
