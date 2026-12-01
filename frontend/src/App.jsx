@@ -1,122 +1,67 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import './App.css'
+import { useState } from 'react';
+import { Activity, BarChart3, History } from 'lucide-react';
+import { useOrderbookStream } from './hooks/useOrderbookStream.js';
+import LiveOrderbookTab from './components/LiveOrderbookTab.jsx';
+import BrokerSummaryTab from './components/BrokerSummaryTab.jsx';
+import OrderbookHistoryTab from './components/OrderbookHistoryTab.jsx';
+import './App.css';
 
-function App() {
-  const [count, setCount] = useState(0)
+const TABS = [
+  { id: 'live', label: 'Live Orderbook', icon: Activity },
+  { id: 'broksum', label: 'Broker Summary', icon: BarChart3 },
+  { id: 'history', label: 'Riwayat & Ringkasan Orderbook', icon: History },
+];
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('live');
+  const stream = useOrderbookStream();
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
+    <div className="app-shell">
+      <header className="app-header">
+        <div className="header-inner">
+          <div className="brand">
+            <span className="brand-title">StockCapture</span>
+            <span className="brand-subtitle">BEI Orderbook &amp; Broker Summary Monitor</span>
+          </div>
 
-      <div className="ticks"></div>
-
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
+          <nav className="tab-nav" aria-label="Navigasi utama">
+            {TABS.map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`tab-btn ${isActive ? 'active' : ''}`}
+                  onClick={() => setActiveTab(tab.id)}
+                >
+                  <Icon size={15} />
+                  <span>{tab.label}</span>
+                  {tab.id === 'live' && stream.streamStatus.isRunning && (
+                    <span className="live-dot" title="Stream Aktif" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
         </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
+      </header>
 
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
-  )
+      <main className="app-main">
+        {activeTab === 'live' && (
+          <LiveOrderbookTab
+            connectionState={stream.connectionState}
+            orderbooks={stream.orderbooks}
+            streamStatus={stream.streamStatus}
+            lastTickAt={stream.lastTickAt}
+            flashMap={stream.flashMap}
+            refreshStatus={stream.refreshStatus}
+          />
+        )}
+        {activeTab === 'broksum' && <BrokerSummaryTab />}
+        {activeTab === 'history' && <OrderbookHistoryTab />}
+      </main>
+    </div>
+  );
 }
-
-export default App
