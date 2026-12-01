@@ -32,6 +32,10 @@ describe('StreamStatusApiTest (Feature)', () => {
     assert.strictEqual(typeof json.data.isRunning, 'boolean');
     assert.ok(Array.isArray(json.data.monitoredSymbols));
     assert.strictEqual(typeof json.data.intervalSeconds, 'number');
+    assert.strictEqual(typeof json.data.maxConcurrentTabs, 'number');
+    assert.ok(json.data.maxConcurrentTabs >= 1 && json.data.maxConcurrentTabs <= 4);
+    assert.ok('startupDurationSeconds' in json.data);
+    assert.ok('lastFlushDurationMs' in json.data);
     assert.ok(typeof json.data.marketSession === 'string');
   });
 });

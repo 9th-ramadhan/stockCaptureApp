@@ -2,6 +2,11 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_SCRAPER_USER_AGENT,
+  resolveConcurrencyLimit,
+  getMaxConcurrentTabs,
+  getMaxStreamSymbols,
+  enableHeavyResourceBlocking,
+  buildStaggeredDelays,
   getBrowserConnectUrl,
   openBrowserSession,
   setupScraperPage,
@@ -210,6 +215,82 @@ describe('BrowserServiceTest (Unit)', () => {
 
       assert.strictEqual(disconnected, false);
       assert.strictEqual(closed, true);
+    });
+
+    it('harus menutup seluruh tab pekerja secara paralel meski salah satu gagal', async () => {
+      let closedCount = 0;
+      await closeBrowserSession(
+        { close: async () => {} },
+        false,
+        [
+          { isClosed: () => false, close: async () => { closedCount++; } },
+          { isClosed: () => false, close: async () => { throw new Error('Tab sudah tertutup'); } },
+          { isClosed: () => false, close: async () => { closedCount++; } },
+        ]
+      );
+      assert.strictEqual(closedCount, 2);
+    });
+  });
+
+  describe('Concurrency Helpers & Resource Blocking', () => {
+    it('resolveConcurrencyLimit harus mengklam nilai antara 1 dan 4 dengan default 4', () => {
+      assert.strictEqual(resolveConcurrencyLimit(undefined), 4);
+      assert.strictEqual(resolveConcurrencyLimit(''), 4);
+      assert.strictEqual(resolveConcurrencyLimit('abc'), 4);
+      assert.strictEqual(resolveConcurrencyLimit(0), 1);
+      assert.strictEqual(resolveConcurrencyLimit(-5), 1);
+      assert.strictEqual(resolveConcurrencyLimit(2), 2);
+      assert.strictEqual(resolveConcurrencyLimit(10), 4);
+    });
+
+    it('getMaxConcurrentTabs dan getMaxStreamSymbols harus membaca env secara dinamis dan dibatasi maksimal 4', () => {
+      assert.strictEqual(getMaxConcurrentTabs({}), 4);
+      assert.strictEqual(getMaxConcurrentTabs({ MAX_CONCURRENT_TABS: '3' }), 3);
+      assert.strictEqual(getMaxConcurrentTabs({ MAX_CONCURRENT_TABS: '9' }), 4);
+      assert.strictEqual(getMaxStreamSymbols({ MAX_CONCURRENT_TABS: '4', MAX_STREAM_SYMBOLS: '6' }), 4);
+      assert.strictEqual(getMaxStreamSymbols({ MAX_CONCURRENT_TABS: '2', MAX_STREAM_SYMBOLS: '4' }), 2);
+    });
+
+    it('enableHeavyResourceBlocking harus memblokir image, font, media dan meneruskan document/script', async () => {
+      let requestHandler = null;
+      let interceptionEnabled = false;
+      const aborted = [];
+      const continued = [];
+
+      const mockPage = {
+        setRequestInterception: async (flag) => {
+          interceptionEnabled = flag;
+        },
+        on: (event, fn) => {
+          if (event === 'request') requestHandler = fn;
+        },
+      };
+
+      await enableHeavyResourceBlocking(mockPage);
+      assert.strictEqual(interceptionEnabled, true);
+      assert.strictEqual(typeof requestHandler, 'function');
+
+      for (const type of ['image', 'font', 'media', 'document', 'xhr']) {
+        requestHandler({
+          resourceType: () => type,
+          isInterceptResolutionHandled: () => false,
+          abort: async () => aborted.push(type),
+          continue: async () => continued.push(type),
+        });
+      }
+
+      assert.deepStrictEqual(aborted, ['image', 'font', 'media']);
+      assert.deepStrictEqual(continued, ['document', 'xhr']);
+    });
+
+    it('buildStaggeredDelays harus menghasilkan delay kumulatif dengan tab pertama 0 ms', () => {
+      const delays = buildStaggeredDelays(4, [500, 1000]);
+      assert.strictEqual(delays.length, 4);
+      assert.strictEqual(delays[0], 0);
+      for (let i = 1; i < delays.length; i++) {
+        const diff = delays[i] - delays[i - 1];
+        assert.ok(diff >= 500 && diff <= 1000, `Selisih stagger ${diff}ms harus antara 500-1000ms`);
+      }
     });
   });
 });

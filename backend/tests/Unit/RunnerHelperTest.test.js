@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { isPastClosingTime } from '../../src/scripts/runnerHelper.js';
+import { isPastClosingTime, formatBatchExecutionSummary } from '../../src/scripts/runnerHelper.js';
 
 describe('RunnerHelperTest (Unit)', () => {
   it('harus mendeteksi di luar jam trading pada akhir pekan (Sabtu & Minggu)', () => {
@@ -24,5 +24,22 @@ describe('RunnerHelperTest (Unit)', () => {
   it('harus mendeteksi di luar jam trading sebelum pembukaan bursa (misal Rabu 08:00 WITA)', () => {
     const beforeOpen = new Date('2026-11-25T00:00:00Z'); // 08:00 WITA
     assert.strictEqual(isPastClosingTime(beforeOpen), true);
+  });
+
+  it('formatBatchExecutionSummary harus menampilkan ringkasan tab paralel, waktu total, dan rata-rata per emiten', () => {
+    const summary = formatBatchExecutionSummary({
+      totalProcessed: 10,
+      successCount: 9,
+      failedCount: 1,
+      concurrencyUsed: 4,
+      durationSeconds: 12.85,
+      avgDurationPerSymbolSeconds: 1.29,
+    });
+    assert.match(summary, /Total: 10/);
+    assert.match(summary, /Sukses: 9/);
+    assert.match(summary, /Gagal: 1/);
+    assert.match(summary, /Tab Paralel: 4/);
+    assert.match(summary, /12\.85s/);
+    assert.match(summary, /1\.29s\/emiten/);
   });
 });
