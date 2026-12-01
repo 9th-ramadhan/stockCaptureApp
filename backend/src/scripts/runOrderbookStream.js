@@ -48,7 +48,10 @@ async function run() {
       });
       const data = await res.json();
       if (res.ok) {
-        writeLog(`✅ Streaming aktif via API: ${JSON.stringify(data)}`);
+        const streamInfo = data.data || {};
+        writeLog(
+          `✅ Streaming aktif via API | Emiten (${streamInfo.monitoredSymbols?.length ?? 0}/${streamInfo.maxConcurrentTabs ?? '-'} tab paralel): ${(streamInfo.monitoredSymbols || []).join(', ') || '-'} | Startup: ${streamInfo.startupDurationSeconds ?? '-'}s | Flush awal: ${streamInfo.lastFlushDurationMs ?? '-'}ms`
+        );
         executedViaApi = true;
 
         // Monitor loop hingga jam tutup bursa tercapai
@@ -71,7 +74,7 @@ async function run() {
             const stData = await stRes.json();
             if (stData.data) {
               writeLog(
-                `📊 [Status Stream] Aktif: ${stData.data.isRunning}, Sesi Tersimpan: ${stData.data.totalSessionsSaved}, Flush Terakhir: ${stData.data.lastFlushTime || '-'}`
+                `📊 [Status Stream] Aktif: ${stData.data.isRunning}, Tab: ${stData.data.activeTabs ?? '-'}/${stData.data.maxConcurrentTabs ?? '-'}, Sesi Tersimpan: ${stData.data.totalSessionsSaved}, Flush Terakhir: ${stData.data.lastFlushTime || '-'} (${stData.data.lastFlushDurationMs ?? '-'}ms)`
               );
             }
           } catch {}
@@ -102,8 +105,10 @@ async function run() {
       );
       const pool = (await import('../config/db.js')).default;
 
-      await startRealtimeOrderbookStream([], { intervalMs: 30000, headless: true });
-      writeLog('✅ Real-Time Orderbook Stream mandiri berhasil diluncurkan.');
+      const startResult = await startRealtimeOrderbookStream([], { intervalMs: 30000, headless: true });
+      writeLog(
+        `✅ Real-Time Orderbook Stream mandiri aktif | Emiten (${startResult.monitoredSymbols?.length ?? 0}/${startResult.maxConcurrentTabs ?? '-'} tab paralel): ${(startResult.monitoredSymbols || []).join(', ') || '-'} | Startup: ${startResult.startupDurationSeconds ?? '-'}s | Flush awal: ${startResult.lastFlushDurationMs ?? '-'}ms`
+      );
 
       const checkInterval = setInterval(async () => {
         if (isPastClosingTime()) {

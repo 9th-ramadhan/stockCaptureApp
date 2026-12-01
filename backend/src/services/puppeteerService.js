@@ -31,12 +31,23 @@ export {
 // 2. Re-export Browser & Autentikasi / Cookies
 export {
   DEFAULT_SCRAPER_USER_AGENT,
+  HARD_MAX_CONCURRENT_TABS,
+  DEFAULT_MAX_CONCURRENT_TABS,
+  BLOCKED_RESOURCE_TYPES,
+  resolveConcurrencyLimit,
+  getMaxConcurrentTabs,
+  getMaxStreamSymbols,
+  enableHeavyResourceBlocking,
+  isSessionAuthError,
+  buildStaggeredDelays,
   findChromeExecutable,
   buildBrowserArgs,
   getBrowserConnectUrl,
   openBrowserSession,
   setupScraperPage,
+  closePagesCleanly,
   closeBrowserSession,
+  runParallelTabWorkerPool,
 } from './browserService.js';
 
 export {

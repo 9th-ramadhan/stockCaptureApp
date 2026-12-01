@@ -1,8 +1,16 @@
+import { performance } from 'perf_hooks';
 import { saveStockCapture } from '../models/stockModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
-import { parseAbbreviatedNumber, randomDelay } from '../utils/formatters.js';
+import { parseAbbreviatedNumber } from '../utils/formatters.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
-import { openBrowserSession, setupScraperPage, closeBrowserSession } from './browserService.js';
+import {
+  openBrowserSession,
+  setupScraperPage,
+  closeBrowserSession,
+  closePagesCleanly,
+  getMaxConcurrentTabs,
+  runParallelTabWorkerPool,
+} from './browserService.js';
 
 /**
  * Ekstraksi daftar kode emiten dari tabel Watchlist Stockbit
@@ -253,40 +261,64 @@ export async function extractOrderbookOnly(page, symbol) {
 
 /**
  * Capture Snapshot Orderbook Terakhir (Digunakan saat Fallback di luar jam bursa atau On-Demand)
+ * menggunakan Reusable Tab Worker Pool paralel (maksimal 4 tab aktif bersamaan).
+ *
  * @param {Array<string>} [symbols=[]] - Daftar kode emiten
  * @param {Object} [options={}]
  * @param {boolean} [options.headless=true]
  * @param {number} [options.limit=null]
+ * @param {number} [options.maxConcurrency=null]
+ * @param {Object} [options._deps={}]
  * @returns {Promise<Object>}
  */
-export async function captureOrderbookSnapshotOnly(symbols = [], { headless = true, limit = null } = {}) {
+export async function captureOrderbookSnapshotOnly(
+  symbols = [],
+  { headless = true, limit = null, maxConcurrency = null, _deps = {} } = {}
+) {
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    closeBrowserSessionFn = closeBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    applyCookiesFn = applyCookies,
+    getWatchlistSymbolsFn = getWatchlistSymbols,
+    extractOrderbookOnlyFn = extractOrderbookOnly,
+    saveStockCaptureFn = saveStockCapture,
+    getMarketSessionFn = getMarketSession,
+    staggerRangeMs = [500, 1000],
+    betweenTaskDelayRangeMs = [300, 700],
+  } = _deps;
+
   let browser;
-  let page;
   let isConnected = false;
-  const startTime = Date.now();
-  const successList = [];
-  const failedList = [];
+  const batchStartTime = performance.now();
 
   try {
-    console.log(`🚀 [Orderbook Fallback Snapshot] Memulai capture Orderbook terakhir (headless: ${headless})...`);
-    ({ browser, isConnected } = await openBrowserSession({
+    const resolvedConcurrency = getMaxConcurrentTabs(process.env, maxConcurrency);
+    console.log(
+      `🚀 [Orderbook Fallback Snapshot] Memulai capture Orderbook terakhir secara paralel (headless: ${headless}, maxTabs: ${resolvedConcurrency})...`
+    );
+
+    ({ browser, isConnected } = await openBrowserSessionFn({
       headless,
       extraArgs: ['--window-size=1920,1080'],
     }));
 
-    page = await setupScraperPage(browser, {
-      isConnected,
-      viewport: { width: 1920, height: 1080 },
-    });
-
-    const hasCookies = isConnected ? true : await applyCookies(page);
-
     let targetSymbols = Array.isArray(symbols) && symbols.length > 0 ? symbols : null;
     if (!targetSymbols) {
-      if (!hasCookies) {
-        throw new Error('Sesi cookies.json diperlukan untuk membaca watchlist Stockbit.');
+      const initPage = await setupScraperPageFn(browser, {
+        isConnected,
+        viewport: { width: 1920, height: 1080 },
+        blockHeavyResources: true,
+      });
+      try {
+        const hasCookies = isConnected ? true : await applyCookiesFn(initPage);
+        if (!hasCookies) {
+          throw new Error('Sesi cookies.json diperlukan untuk membaca watchlist Stockbit.');
+        }
+        targetSymbols = await getWatchlistSymbolsFn(initPage);
+      } finally {
+        await closePagesCleanly([initPage]);
       }
-      targetSymbols = await getWatchlistSymbols(page);
     }
 
     if (limit && Number(limit) > 0) {
@@ -295,15 +327,24 @@ export async function captureOrderbookSnapshotOnly(symbols = [], { headless = tr
 
     console.log(`🎯 [Orderbook Snapshot] Total emiten yang akan diproses: ${targetSymbols.length}`);
 
-    for (let i = 0; i < targetSymbols.length; i++) {
-      const symbol = targetSymbols[i].toUpperCase().trim();
-      console.log(`\n[${i + 1}/${targetSymbols.length}] Mengambil snapshot Orderbook: ${symbol}`);
+    const poolResult = await runParallelTabWorkerPool({
+      symbols: targetSymbols,
+      browser,
+      isConnected,
+      maxConcurrency: resolvedConcurrency,
+      viewport: { width: 1920, height: 1080 },
+      blockHeavyResources: true,
+      staggerRangeMs,
+      betweenTaskDelayRangeMs,
+      modeLabel: 'ORDERBOOK',
+      batchStartTime,
+      applyCookiesFn,
+      setupPageFn: setupScraperPageFn,
+      processSymbol: async ({ page, symbol }) => {
+        const obData = await extractOrderbookOnlyFn(page, symbol);
+        const marketSession = getMarketSessionFn();
 
-      try {
-        const obData = await extractOrderbookOnly(page, symbol);
-        const marketSession = getMarketSession();
-
-        const saveResult = await saveStockCapture({
+        const saveResult = await saveStockCaptureFn({
           stockCode: symbol,
           lastPrice: obData.lastPrice,
           priceChangePct: obData.priceChangePct,
@@ -314,47 +355,26 @@ export async function captureOrderbookSnapshotOnly(symbols = [], { headless = tr
           capturedAt: new Date(),
         });
 
-        successList.push({
+        return {
           symbol,
           lastPrice: obData.lastPrice,
           priceChangePct: obData.priceChangePct,
           marketSession,
           orderbookCount: obData.orderbookList.length,
           sessionId: saveResult.sessionId,
-        });
-
-        console.log(
-          `✅ [Snapshot Sukses] ${symbol}: Harga ${obData.lastPrice}, ${obData.orderbookList.length} baris orderbook tersimpan (Sesi: ${marketSession})`
-        );
-      } catch (err) {
-        console.error(`❌ [Snapshot Gagal] ${symbol}:`, err.message);
-        failedList.push({ symbol, error: err.message });
-      }
-
-      if (i < targetSymbols.length - 1) {
-        await randomDelay(1500, 3000);
-      }
-    }
-
-    const durationSeconds = ((Date.now() - startTime) / 1000).toFixed(2);
-    console.log(
-      `\n🏁 [Snapshot Selesai] Total: ${targetSymbols.length}, Sukses: ${successList.length}, Gagal: ${failedList.length} (${durationSeconds}s)`
-    );
+        };
+      },
+    });
 
     return {
       success: true,
       captureType: 'ORDERBOOK',
       isFallback: true,
-      durationSeconds: Number(durationSeconds),
-      totalProcessed: targetSymbols.length,
-      successCount: successList.length,
-      failedCount: failedList.length,
-      successList,
-      failedList,
+      ...poolResult,
     };
   } finally {
     if (browser) {
-      await closeBrowserSession(browser, isConnected, isConnected && page ? [page] : []);
+      await closeBrowserSessionFn(browser, isConnected, []);
       console.log(
         isConnected
           ? '🔌 Koneksi Chrome remote debugging [Snapshot] berhasil diputus.'

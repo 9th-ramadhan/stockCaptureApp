@@ -1,3 +1,4 @@
+import { performance } from 'perf_hooks';
 import { saveStockCapture } from '../models/stockModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import { parseAbbreviatedNumber } from '../utils/formatters.js';
@@ -6,6 +7,10 @@ import {
   openBrowserSession,
   setupScraperPage,
   closeBrowserSession,
+  closePagesCleanly,
+  getMaxStreamSymbols,
+  buildStaggeredDelays,
+  isSessionAuthError,
 } from './browserService.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
@@ -15,6 +20,8 @@ import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScrape
  */
 export const streamingState = {
   isRunning: false,
+  isFlushing: false,
+  flushCount: 0,
   browser: null,
   isConnectedBrowser: false,
   pages: new Map(), // symbol -> page
@@ -24,8 +31,13 @@ export const streamingState = {
   marketCheckTimer: null,
   monitoredSymbols: [],
   intervalMs: 30000,
+  maxConcurrentTabs: getMaxStreamSymbols(),
   startTime: null,
   lastFlushTime: null,
+  startupDurationMs: null,
+  startupDurationSeconds: null,
+  lastFlushDurationMs: null,
+  lastFlushDurationSeconds: null,
   totalSessionsSaved: 0,
 };
 
@@ -119,80 +131,136 @@ export function handleWebSocketFrame(symbol, payloadData) {
 }
 
 /**
- * Sinkronisasi dan flushing in-memory orderbook ke database MySQL setiap interval 30 detik
+ * Sinkronisasi dan flushing in-memory orderbook ke database MySQL setiap interval throttling.
+ * @param {Object} [options={}]
+ * @param {Object} [options._deps={}]
+ * @returns {Promise<Object|null>}
  */
-export async function flushDirtyOrderbooksToDb() {
-  if (!streamingState.isRunning) return;
+export async function flushDirtyOrderbooksToDb({ _deps = {} } = {}) {
+  if (!streamingState.isRunning || streamingState.isFlushing) return null;
 
-  const entriesToSave = [];
+  const {
+    extractOrderbookFromPageFn = extractOrderbookFromPage,
+    saveStockCaptureFn = saveStockCapture,
+    getMarketSessionFn = getMarketSession,
+  } = _deps;
 
-  for (const [symbol, state] of streamingState.latestOrderbookMap.entries()) {
-    // Sinkronisasi data terkini dari DOM halaman aktif agar seluruh level 1-10 selalu presisi
-    const page = streamingState.pages.get(symbol);
-    if (page && !page.isClosed()) {
-      try {
-        const domResult = await extractOrderbookFromPage(page, symbol);
-        if (domResult && domResult.rawRows && domResult.rawRows.length > 0) {
-          const formattedList = domResult.rawRows.map((r, idx) => ({
-            level_order: idx + 1,
-            bidFreq: Math.round(parseAbbreviatedNumber(r.bidFreq)),
-            bidLot: Math.round(parseAbbreviatedNumber(r.bidLot)),
-            bidPrice: Math.round(parseAbbreviatedNumber(r.bidPrice)),
-            offerPrice: Math.round(parseAbbreviatedNumber(r.offerPrice)),
-            offerLot: Math.round(parseAbbreviatedNumber(r.offerLot)),
-            offerFreq: Math.round(parseAbbreviatedNumber(r.offerFreq)),
-          }));
+  streamingState.isFlushing = true;
+  const flushStart = performance.now();
 
-          const domPrice = Math.round(parseAbbreviatedNumber(domResult.lastPriceRaw));
-          if (domPrice > 0) state.lastPrice = domPrice;
+  try {
+    const mapEntries = Array.from(streamingState.latestOrderbookMap.entries());
 
-          if (domResult.priceChangePctRaw) {
-            const pct = parseFloat(domResult.priceChangePctRaw.replace(/[^0-9.-]/g, ''));
-            if (!isNaN(pct)) state.priceChangePct = pct;
-          }
-
-          state.orderbookList = formattedList;
-          state.isDirty = true;
-          state.lastUpdated = new Date().toISOString();
+    // 1. Sinkronisasi DOM fallback secara paralel dari seluruh tab aktif
+    await Promise.allSettled(
+      mapEntries.map(async ([symbol, state]) => {
+        const page = streamingState.pages.get(symbol);
+        if (!page || (typeof page.isClosed === 'function' && page.isClosed())) {
+          return;
         }
-      } catch (pageErr) {
-        // Abaikan error evaluasi individual
+        try {
+          const domResult = await extractOrderbookFromPageFn(page, symbol);
+          if (domResult && domResult.rawRows && domResult.rawRows.length > 0) {
+            const formattedList = domResult.rawRows.map((r, idx) => ({
+              level_order: idx + 1,
+              bidFreq: Math.round(parseAbbreviatedNumber(r.bidFreq)),
+              bidLot: Math.round(parseAbbreviatedNumber(r.bidLot)),
+              bidPrice: Math.round(parseAbbreviatedNumber(r.bidPrice)),
+              offerPrice: Math.round(parseAbbreviatedNumber(r.offerPrice)),
+              offerLot: Math.round(parseAbbreviatedNumber(r.offerLot)),
+              offerFreq: Math.round(parseAbbreviatedNumber(r.offerFreq)),
+            }));
+
+            const domPrice = Math.round(parseAbbreviatedNumber(domResult.lastPriceRaw));
+            if (domPrice > 0) state.lastPrice = domPrice;
+
+            if (domResult.priceChangePctRaw) {
+              const pct = parseFloat(domResult.priceChangePctRaw.replace(/[^0-9.-]/g, ''));
+              if (!isNaN(pct)) state.priceChangePct = pct;
+            }
+
+            state.orderbookList = formattedList;
+            state.isDirty = true;
+            state.lastUpdated = new Date().toISOString();
+          }
+        } catch {
+          // Abaikan error evaluasi DOM individual
+        }
+      })
+    );
+
+    const entriesToSave = [];
+    for (const state of streamingState.latestOrderbookMap.values()) {
+      if (state.isDirty && state.orderbookList && state.orderbookList.length > 0) {
+        entriesToSave.push(state);
       }
     }
 
-    if (state.isDirty && state.orderbookList && state.orderbookList.length > 0) {
-      entriesToSave.push(state);
+    if (entriesToSave.length === 0) {
+      return {
+        savedCount: 0,
+        savedSymbols: [],
+        flushDurationMs: 0,
+        flushDurationSeconds: 0,
+      };
     }
-  }
 
-  if (entriesToSave.length === 0) {
-    return;
-  }
+    // 2. Simpan seluruh emiten dirty ke MySQL secara paralel (connection pool mysql2)
+    const savedSymbols = [];
+    await Promise.allSettled(
+      entriesToSave.map(async (entry) => {
+        try {
+          const marketSession = getMarketSessionFn();
+          await saveStockCaptureFn({
+            stockCode: entry.symbol,
+            lastPrice: entry.lastPrice,
+            priceChangePct: entry.priceChangePct,
+            captureType: 'ORDERBOOK',
+            marketSession,
+            orderbookList: entry.orderbookList,
+            broksumList: [],
+            capturedAt: new Date(),
+          });
 
-  for (const entry of entriesToSave) {
-    try {
-      const marketSession = getMarketSession();
-      const saveResult = await saveStockCapture({
-        stockCode: entry.symbol,
-        lastPrice: entry.lastPrice,
-        priceChangePct: entry.priceChangePct,
-        captureType: 'ORDERBOOK',
-        marketSession,
-        orderbookList: entry.orderbookList,
-        broksumList: [],
-        capturedAt: new Date(),
-      });
+          entry.isDirty = false;
+          streamingState.totalSessionsSaved++;
+          savedSymbols.push(entry.symbol);
+        } catch (err) {
+          console.error(`❌ [Stream Flush Error] Gagal menyimpan Orderbook ${entry.symbol}:`, err.message);
+        }
+      })
+    );
 
-      entry.isDirty = false;
-      streamingState.totalSessionsSaved++;
+    if (savedSymbols.length > 0) {
+      streamingState.flushCount += 1;
+      const elapsedMs = performance.now() - flushStart;
+      const flushDurationMs = Math.round(elapsedMs);
+      const flushDurationSeconds = Number((elapsedMs / 1000).toFixed(2));
+
+      streamingState.lastFlushDurationMs = flushDurationMs;
+      streamingState.lastFlushDurationSeconds = flushDurationSeconds;
       streamingState.lastFlushTime = new Date().toISOString();
 
       console.log(
-        `💾 [Stream 30s] ${entry.symbol} Orderbook disimpan (Session #${saveResult.sessionId}, Sesi: ${marketSession}, Harga: ${entry.lastPrice}, OB: ${entry.orderbookList.length} baris)`
+        `💾 [Flush #${streamingState.flushCount}] ${savedSymbols.length} emiten (${savedSymbols.join(', ')}) berhasil dicatat ke DB dalam ${flushDurationSeconds.toFixed(2)} detik`
       );
-    } catch (err) {
-      console.error(`❌ [Stream Flush Error] Gagal menyimpan Orderbook ${entry.symbol}:`, err.message);
+
+      return {
+        savedCount: savedSymbols.length,
+        savedSymbols,
+        flushDurationMs,
+        flushDurationSeconds,
+      };
     }
+
+    return {
+      savedCount: 0,
+      savedSymbols: [],
+      flushDurationMs: Math.round(performance.now() - flushStart),
+      flushDurationSeconds: Number(((performance.now() - flushStart) / 1000).toFixed(2)),
+    };
+  } finally {
+    streamingState.isFlushing = false;
   }
 }
 
@@ -229,13 +297,20 @@ export function checkMarketClosingTime() {
 
 /**
  * Mode 2: Memulai streaming real-time Orderbook via Chrome DevTools Protocol (CDP) WebSocket
+ * dengan inisialisasi tab paralel maksimal 4 tab aktif dan staggered start 500-1000 ms.
+ *
  * @param {Array<string>} [symbols=[]] - Daftar kode emiten yang akan dipantau
  * @param {Object} [options={}]
  * @param {number} [options.intervalMs=30000] - Interval throttling penyimpanan (default 30 detik)
  * @param {boolean} [options.headless=true]
+ * @param {number|null} [options.maxSymbols=null]
+ * @param {Object} [options._deps={}]
  * @returns {Promise<Object>}
  */
-export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 30000, headless = true } = {}) {
+export async function startRealtimeOrderbookStream(
+  symbols = [],
+  { intervalMs = 30000, headless = true, maxSymbols: overrideMaxSymbols = null, _deps = {} } = {}
+) {
   if (streamingState.isRunning) {
     return {
       status: 'already_running',
@@ -243,20 +318,36 @@ export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 
       monitoredSymbols: streamingState.monitoredSymbols,
       totalSessionsSaved: streamingState.totalSessionsSaved,
       lastFlushTime: streamingState.lastFlushTime,
+      maxConcurrentTabs: streamingState.maxConcurrentTabs,
+      startupDurationSeconds: streamingState.startupDurationSeconds,
+      lastFlushDurationMs: streamingState.lastFlushDurationMs,
     };
   }
 
-  const maxSymbols = Number(process.env.MAX_STREAM_SYMBOLS) || 5;
+  const {
+    findChromeExecutableFn = findChromeExecutable,
+    openBrowserSessionFn = openBrowserSession,
+    closeBrowserSessionFn = closeBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    applyCookiesFn = applyCookies,
+    getWatchlistSymbolsFn = getWatchlistSymbols,
+    ensurePageAuthenticatedFn = ensurePageAuthenticated,
+    staggerRangeMs = [500, 1000],
+    settleDelayMs = 1200,
+  } = _deps;
+
+  const maxConcurrentTabs = getMaxStreamSymbols(process.env, overrideMaxSymbols);
   const configuredIntervalMs = Number(process.env.STREAM_INTERVAL_MS) || intervalMs || 30000;
+  const startupStart = performance.now();
 
   console.log(`\n=============================================================`);
-  console.log(`🚀 [Mode 2] Memulai Real-Time Orderbook Stream via CDP WebSocket`);
-  console.log(`   Sampling Interval: ${configuredIntervalMs / 1000} detik | Max Emiten: ${maxSymbols}`);
+  console.log(`🚀 [Mode 2] Memulai Real-Time Orderbook Stream via CDP WebSocket (Paralel)`);
+  console.log(`   Sampling Interval: ${configuredIntervalMs / 1000} detik | Max Tab Paralel: ${maxConcurrentTabs}`);
   console.log(`=============================================================`);
 
   // Luncurkan browser Chromium atau hubungkan ke Chrome aktif (CHROME_BROWSER_URL)
-  const realChromePath = findChromeExecutable();
-  const { browser, isConnected } = await openBrowserSession({
+  const realChromePath = findChromeExecutableFn();
+  const { browser, isConnected } = await openBrowserSessionFn({
     headless,
     executablePath: realChromePath,
     extraArgs: ['--disable-accelerated-2d-canvas', '--window-size=1600,900'],
@@ -265,9 +356,18 @@ export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 
   streamingState.browser = browser;
   streamingState.isConnectedBrowser = isConnected;
   streamingState.isRunning = true;
+  streamingState.isFlushing = false;
+  streamingState.flushCount = 0;
   streamingState.intervalMs = configuredIntervalMs;
+  streamingState.maxConcurrentTabs = maxConcurrentTabs;
   streamingState.startTime = new Date().toISOString();
+  streamingState.lastFlushTime = null;
+  streamingState.startupDurationMs = null;
+  streamingState.startupDurationSeconds = null;
+  streamingState.lastFlushDurationMs = null;
+  streamingState.lastFlushDurationSeconds = null;
   streamingState.totalSessionsSaved = 0;
+  streamingState.monitoredSymbols = [];
   streamingState.pages.clear();
   streamingState.cdpClients.clear();
   streamingState.latestOrderbookMap.clear();
@@ -276,107 +376,186 @@ export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 
     // 1. Tentukan daftar target emiten
     let targetSymbols = Array.isArray(symbols) && symbols.length > 0 ? symbols : null;
     if (!targetSymbols) {
-      const initPage = await setupScraperPage(browser, { isConnected, viewport: null });
-      try {
-        if (!isConnected) {
-          await applyCookies(initPage);
-        }
-        targetSymbols = await getWatchlistSymbols(initPage);
-      } finally {
-        if (initPage && !initPage.isClosed()) {
-          await initPage.close();
-        }
-      }
-    }
-
-    targetSymbols = targetSymbols.map((s) => s.toUpperCase().trim()).slice(0, maxSymbols);
-    streamingState.monitoredSymbols = targetSymbols;
-
-    console.log(`🎯 Emiten yang dipantau real-time: ${targetSymbols.join(', ')}`);
-
-    // 2. Buka setiap emiten dalam tab terpisah dengan CDP Network WebSocket Listener
-    for (const symbol of targetSymbols) {
-      const page = await setupScraperPage(browser, {
+      const initPage = await setupScraperPageFn(browser, {
         isConnected,
-        viewport: { width: 1440, height: 900 },
+        viewport: null,
+        blockHeavyResources: true,
       });
-
-      // Blokir aset berat untuk menghemat bandwidth & memori RAM
-      await page.setRequestInterception(true);
-      page.on('request', (req) => {
-        const resourceType = req.resourceType();
-        if (['image', 'font', 'media'].includes(resourceType)) {
-          req.abort();
-        } else {
-          req.continue();
+      try {
+        const hasCookies = isConnected ? true : await applyCookiesFn(initPage);
+        if (!hasCookies) {
+          throw new Error('Sesi cookies.json diperlukan untuk membaca watchlist Stockbit.');
         }
-      });
-
-      if (!isConnected) {
-        await applyCookies(page);
+        targetSymbols = await getWatchlistSymbolsFn(initPage);
+      } finally {
+        await closePagesCleanly([initPage]);
       }
-
-      // Aktifkan Chrome DevTools Protocol Session
-      const client = await page.createCDPSession();
-      await client.send('Network.enable');
-
-      // Dengarkan streaming WebSocket frames
-      client.on('Network.webSocketFrameReceived', (params) => {
-        const payloadData = params.response?.payloadData;
-        handleWebSocketFrame(symbol, payloadData);
-      });
-
-      streamingState.pages.set(symbol, page);
-      streamingState.cdpClients.set(symbol, client);
-
-      // Inisialisasi state in-memory
-      streamingState.latestOrderbookMap.set(symbol, {
-        symbol,
-        lastPrice: null,
-        priceChangePct: null,
-        orderbookList: [],
-        isDirty: false,
-        lastUpdated: null,
-      });
-
-      // Buka halaman emiten
-      const url = `https://stockbit.com/symbol/${symbol}`;
-      console.log(`🌐 [Stream Tab] Membuka ${symbol}: ${url}`);
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 35000 });
-
-      if (isAuthFlowUrl(page.url())) {
-        await ensurePageAuthenticated(page, url);
-      }
-
-      // Beri jeda antar tab agar CPU tidak melonjak
-      await new Promise((r) => setTimeout(r, 1500));
     }
 
-    // 3. Jalankan timer throttling 30 detik
+    const normalizedSymbols = Array.from(
+      new Set(
+        (Array.isArray(targetSymbols) ? targetSymbols : [])
+          .map((s) => (typeof s === 'string' ? s.toUpperCase().trim() : ''))
+          .filter(Boolean)
+      )
+    );
+
+    let skippedSymbols = [];
+    if (normalizedSymbols.length > maxConcurrentTabs) {
+      skippedSymbols = normalizedSymbols.slice(maxConcurrentTabs);
+      targetSymbols = normalizedSymbols.slice(0, maxConcurrentTabs);
+      console.warn(
+        `⚠️ [Stream Limit] Diminta ${normalizedSymbols.length} emiten, namun batas maksimal adalah ${maxConcurrentTabs} tab paralel. Emiten tidak diikutsertakan (${skippedSymbols.length}): ${skippedSymbols.join(', ')}`
+      );
+    } else {
+      targetSymbols = normalizedSymbols;
+    }
+
+    console.log(`🎯 Emiten yang dipantau real-time (${targetSymbols.length} tab): ${targetSymbols.join(', ')}`);
+
+    // 2. Buka seluruh tab secara paralel dengan staggered start 500-1000 ms dan CDPSession independen
+    const staggerDelays = buildStaggeredDelays(targetSymbols.length, staggerRangeMs);
+    let authAbortError = null;
+
+    await Promise.allSettled(
+      targetSymbols.map(async (symbol, idx) => {
+        const delayMs = staggerDelays[idx] || 0;
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+        if (authAbortError) return;
+
+        let page = null;
+        let client = null;
+        try {
+          page = await setupScraperPageFn(browser, {
+            isConnected,
+            viewport: { width: 1440, height: 900 },
+            blockHeavyResources: true,
+          });
+
+          if (!isConnected) {
+            await applyCookiesFn(page);
+          }
+
+          // Aktifkan Chrome DevTools Protocol Session independen per tab
+          client = await page.createCDPSession();
+          await client.send('Network.enable');
+
+          // Dengarkan streaming WebSocket frames terikat ke symbol ini
+          client.on('Network.webSocketFrameReceived', (params) => {
+            const payloadData = params?.response?.payloadData;
+            handleWebSocketFrame(symbol, payloadData);
+          });
+
+          streamingState.pages.set(symbol, page);
+          streamingState.cdpClients.set(symbol, client);
+
+          // Inisialisasi state in-memory
+          streamingState.latestOrderbookMap.set(symbol, {
+            symbol,
+            lastPrice: null,
+            priceChangePct: null,
+            orderbookList: [],
+            isDirty: false,
+            lastUpdated: null,
+          });
+
+          const url = `https://stockbit.com/symbol/${symbol}`;
+          console.log(`🌐 [Stream Tab #${idx + 1}] Membuka ${symbol}: ${url}`);
+          await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 35000 });
+
+          if (isAuthFlowUrl(page.url())) {
+            await ensurePageAuthenticatedFn(page, url);
+          }
+
+          if (typeof page.waitForSelector === 'function') {
+            try {
+              await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
+            } catch {
+              if (isAuthFlowUrl(page.url())) {
+                await ensurePageAuthenticatedFn(page, url);
+              }
+            }
+          }
+
+          if (settleDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, settleDelayMs));
+          }
+        } catch (tabErr) {
+          streamingState.pages.delete(symbol);
+          streamingState.cdpClients.delete(symbol);
+          streamingState.latestOrderbookMap.delete(symbol);
+
+          if (client && typeof client.detach === 'function') {
+            try {
+              await client.detach();
+            } catch {}
+          }
+          await closePagesCleanly([page]);
+
+          if (isSessionAuthError(tabErr)) {
+            tabErr.isAuthError = true;
+            tabErr.statusCode = 401;
+            if (!authAbortError) {
+              authAbortError = tabErr;
+            }
+            return;
+          }
+
+          console.error(`❌ [Stream Tab Error] Gagal menyiapkan tab ${symbol}:`, tabErr.message);
+        }
+      })
+    );
+
+    if (authAbortError) {
+      throw authAbortError;
+    }
+
+    const activeSymbols = targetSymbols.filter((symbol) => streamingState.pages.has(symbol));
+    if (targetSymbols.length > 0 && activeSymbols.length === 0) {
+      throw new Error('Tidak ada tab streaming Orderbook yang berhasil diinisialisasi.');
+    }
+
+    streamingState.monitoredSymbols = activeSymbols;
+
+    // 3. Lakukan evaluasi & flush snapshot awal agar startupDuration mengukur hingga data awal tersimpan
+    await flushDirtyOrderbooksToDb({ _deps });
+
+    const startupElapsedMs = performance.now() - startupStart;
+    streamingState.startupDurationMs = Math.round(startupElapsedMs);
+    streamingState.startupDurationSeconds = Number((startupElapsedMs / 1000).toFixed(2));
+
+    console.log(
+      `✅ [Stream Startup] ${activeSymbols.length} tab paralel siap & snapshot awal diproses dalam ${streamingState.startupDurationSeconds.toFixed(2)} detik`
+    );
+
+    // 4. Jalankan satu timer throttling global (default 30 detik)
     streamingState.intervalTimer = setInterval(() => {
-      flushDirtyOrderbooksToDb().catch((e) => console.error('Error saat flush 30s:', e.message));
+      flushDirtyOrderbooksToDb({ _deps }).catch((e) => console.error('Error saat flush 30s:', e.message));
     }, streamingState.intervalMs);
 
-    // 4. Jalankan timer pengecekan jam tutup bursa setiap 1 menit
+    // 5. Jalankan timer pengecekan jam tutup bursa setiap 1 menit
     streamingState.marketCheckTimer = setInterval(() => {
       checkMarketClosingTime();
     }, 60000);
 
-    // Lakukan evaluasi pertama setelah 5 detik
-    setTimeout(() => {
-      flushDirtyOrderbooksToDb().catch((e) => console.error('Error inisiasi awal flush:', e.message));
-    }, 5000);
-
     return {
       status: 'started',
       message: 'Streaming real-time Orderbook berhasil dimulai',
-      monitoredSymbols: targetSymbols,
+      monitoredSymbols: activeSymbols,
+      skippedSymbols,
       intervalSeconds: streamingState.intervalMs / 1000,
       startTime: streamingState.startTime,
+      maxConcurrentTabs: streamingState.maxConcurrentTabs,
+      startupDurationMs: streamingState.startupDurationMs,
+      startupDurationSeconds: streamingState.startupDurationSeconds,
+      lastFlushDurationMs: streamingState.lastFlushDurationMs,
     };
   } catch (err) {
     console.error('❌ Gagal memulai Real-Time Orderbook Stream:', err.message);
-    await stopRealtimeOrderbookStream('START_ERROR');
+    const reason = isSessionAuthError(err) ? 'AUTH_ERROR' : 'START_ERROR';
+    await stopRealtimeOrderbookStream(reason, { _deps: { closeBrowserSessionFn } });
     throw err;
   }
 }
@@ -384,8 +563,10 @@ export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 
 /**
  * Menghentikan layanan streaming real-time Orderbook secara aman (Graceful Shutdown)
  * @param {string} [reason='MANUAL']
+ * @param {Object} [options={}]
+ * @param {Object} [options._deps={}]
  */
-export async function stopRealtimeOrderbookStream(reason = 'MANUAL') {
+export async function stopRealtimeOrderbookStream(reason = 'MANUAL', { _deps = {} } = {}) {
   if (!streamingState.isRunning) {
     return {
       status: 'not_running',
@@ -393,6 +574,7 @@ export async function stopRealtimeOrderbookStream(reason = 'MANUAL') {
     };
   }
 
+  const { closeBrowserSessionFn = closeBrowserSession } = _deps;
   console.log(`🛑 Menghentikan Real-Time Orderbook Stream (Alasan: ${reason})...`);
 
   // Bersihkan interval timer
@@ -405,37 +587,37 @@ export async function stopRealtimeOrderbookStream(reason = 'MANUAL') {
     streamingState.marketCheckTimer = null;
   }
 
-  // Flush data tersisa ke database
-  try {
-    console.log('💾 Menyimpan sisa buffer terakhir ke database...');
-    await flushDirtyOrderbooksToDb();
-  } catch (err) {
-    console.error('Gagal menyimpan sisa buffer:', err.message);
+  // Flush data tersisa ke database (lewati jika gagal startup atau sesi 401)
+  if (reason !== 'START_ERROR' && reason !== 'AUTH_ERROR') {
+    try {
+      console.log('💾 Menyimpan sisa buffer terakhir ke database...');
+      await flushDirtyOrderbooksToDb({ _deps });
+    } catch (err) {
+      console.error('Gagal menyimpan sisa buffer:', err.message);
+    }
   }
 
-  // Tutup CDP sessions & pages
-  for (const [symbol, client] of streamingState.cdpClients.entries()) {
-    try {
-      await client.detach();
-    } catch {}
-  }
+  // Detach seluruh CDP sessions secara paralel
+  const cdpClients = Array.from(streamingState.cdpClients.values());
+  await Promise.allSettled(
+    cdpClients.map((client) => (client && typeof client.detach === 'function' ? client.detach() : Promise.resolve()))
+  );
   streamingState.cdpClients.clear();
 
-  for (const [symbol, page] of streamingState.pages.entries()) {
-    try {
-      if (!page.isClosed()) await page.close();
-    } catch {}
-  }
+  // Tutup seluruh tab streaming secara paralel
+  const activePages = Array.from(streamingState.pages.values());
+  await closePagesCleanly(activePages);
   streamingState.pages.clear();
 
   // Tutup browser atau putus koneksi jika mode remote debugging
   if (streamingState.browser) {
-    await closeBrowserSession(streamingState.browser, streamingState.isConnectedBrowser);
+    await closeBrowserSessionFn(streamingState.browser, streamingState.isConnectedBrowser, []);
     streamingState.browser = null;
     streamingState.isConnectedBrowser = false;
   }
 
   streamingState.isRunning = false;
+  streamingState.isFlushing = false;
   console.log('✅ Real-Time Orderbook Stream berhasil dihentikan secara bersih.');
 
   return {
@@ -444,6 +626,7 @@ export async function stopRealtimeOrderbookStream(reason = 'MANUAL') {
     reason,
     totalSessionsSaved: streamingState.totalSessionsSaved,
     lastFlushTime: streamingState.lastFlushTime,
+    lastFlushDurationMs: streamingState.lastFlushDurationMs,
   };
 }
 
@@ -459,6 +642,12 @@ export function getRealtimeOrderbookStatus() {
     lastFlushTime: streamingState.lastFlushTime,
     totalSessionsSaved: streamingState.totalSessionsSaved,
     activeTabs: streamingState.pages.size,
+    maxConcurrentTabs: streamingState.maxConcurrentTabs || getMaxStreamSymbols(),
+    startupDurationMs: streamingState.startupDurationMs,
+    startupDurationSeconds: streamingState.startupDurationSeconds,
+    lastFlushDurationMs: streamingState.lastFlushDurationMs,
+    lastFlushDurationSeconds: streamingState.lastFlushDurationSeconds,
+    flushCount: streamingState.flushCount,
     marketSession: getMarketSession(),
   };
 }

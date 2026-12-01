@@ -1,7 +1,15 @@
+import { performance } from 'perf_hooks';
 import { saveStockCapture } from '../models/stockModel.js';
 import { parseAbbreviatedNumber, parseTradeDate } from '../utils/formatters.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
-import { openBrowserSession, setupScraperPage, closeBrowserSession } from './browserService.js';
+import {
+  openBrowserSession,
+  setupScraperPage,
+  closeBrowserSession,
+  closePagesCleanly,
+  getMaxConcurrentTabs,
+  runParallelTabWorkerPool,
+} from './browserService.js';
 import { getWatchlistSymbols } from './orderbookScraperService.js';
 
 /**
@@ -272,40 +280,63 @@ export async function extractBrokerSummaryOnly(page, symbol) {
 
 /**
  * Mode 1: Menjalankan capture Broker Summary harian untuk seluruh atau sebagian emiten
+ * menggunakan Reusable Tab Worker Pool paralel (maksimal 4 tab aktif bersamaan).
+ *
  * @param {Array<string>} [symbols=[]] - Daftar kode emiten
  * @param {Object} [options={}]
  * @param {boolean} [options.headless=true]
  * @param {number} [options.limit=null]
+ * @param {number} [options.maxConcurrency=null]
+ * @param {Object} [options._deps={}]
  * @returns {Promise<Object>}
  */
-export async function captureBrokerSummaryOnly(symbols = [], { headless = true, limit = null } = {}) {
+export async function captureBrokerSummaryOnly(
+  symbols = [],
+  { headless = true, limit = null, maxConcurrency = null, _deps = {} } = {}
+) {
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    closeBrowserSessionFn = closeBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    applyCookiesFn = applyCookies,
+    getWatchlistSymbolsFn = getWatchlistSymbols,
+    extractBrokerSummaryFn = extractBrokerSummaryOnly,
+    saveStockCaptureFn = saveStockCapture,
+    staggerRangeMs = [500, 1000],
+    betweenTaskDelayRangeMs = [300, 700],
+  } = _deps;
+
   let browser;
-  let page;
   let isConnected = false;
-  const startTime = Date.now();
-  const successList = [];
-  const failedList = [];
+  const batchStartTime = performance.now();
 
   try {
-    console.log(`🚀 [Mode 1] Memulai capture Broker Summary harian (headless: ${headless})...`);
-    ({ browser, isConnected } = await openBrowserSession({
+    const resolvedConcurrency = getMaxConcurrentTabs(process.env, maxConcurrency);
+    console.log(
+      `🚀 [Mode 1] Memulai capture Broker Summary harian secara paralel (headless: ${headless}, maxTabs: ${resolvedConcurrency})...`
+    );
+
+    ({ browser, isConnected } = await openBrowserSessionFn({
       headless,
       extraArgs: ['--window-size=1920,1080'],
     }));
 
-    page = await setupScraperPage(browser, {
-      isConnected,
-      viewport: { width: 1920, height: 1080 },
-    });
-
-    const hasCookies = isConnected ? true : await applyCookies(page);
-
     let targetSymbols = Array.isArray(symbols) && symbols.length > 0 ? symbols : null;
     if (!targetSymbols) {
-      if (!hasCookies) {
-        throw new Error('Sesi cookies.json diperlukan untuk membaca watchlist Stockbit.');
+      const initPage = await setupScraperPageFn(browser, {
+        isConnected,
+        viewport: { width: 1920, height: 1080 },
+        blockHeavyResources: true,
+      });
+      try {
+        const hasCookies = isConnected ? true : await applyCookiesFn(initPage);
+        if (!hasCookies) {
+          throw new Error('Sesi cookies.json diperlukan untuk membaca watchlist Stockbit.');
+        }
+        targetSymbols = await getWatchlistSymbolsFn(initPage);
+      } finally {
+        await closePagesCleanly([initPage]);
       }
-      targetSymbols = await getWatchlistSymbols(page);
     }
 
     if (limit && Number(limit) > 0) {
@@ -314,15 +345,24 @@ export async function captureBrokerSummaryOnly(symbols = [], { headless = true, 
 
     console.log(`🎯 [Mode 1] Total emiten yang akan diproses: ${targetSymbols.length}`);
 
-    for (let i = 0; i < targetSymbols.length; i++) {
-      const symbol = targetSymbols[i].toUpperCase().trim();
-      console.log(`\n[${i + 1}/${targetSymbols.length}] Mengambil Broker Summary: ${symbol}`);
-
-      try {
-        const broksumData = await extractBrokerSummaryOnly(page, symbol);
+    const poolResult = await runParallelTabWorkerPool({
+      symbols: targetSymbols,
+      browser,
+      isConnected,
+      maxConcurrency: resolvedConcurrency,
+      viewport: { width: 1920, height: 1080 },
+      blockHeavyResources: true,
+      staggerRangeMs,
+      betweenTaskDelayRangeMs,
+      modeLabel: 'BROKSUM',
+      batchStartTime,
+      applyCookiesFn,
+      setupPageFn: setupScraperPageFn,
+      processSymbol: async ({ page, symbol }) => {
+        const broksumData = await extractBrokerSummaryFn(page, symbol);
 
         // Simpan ke database dengan capture_type = 'BROKSUM'
-        const saveResult = await saveStockCapture({
+        const saveResult = await saveStockCaptureFn({
           stockCode: symbol,
           lastPrice: broksumData.lastPrice,
           priceChangePct: broksumData.priceChangePct,
@@ -333,44 +373,24 @@ export async function captureBrokerSummaryOnly(symbols = [], { headless = true, 
           isDailyFinal: 1,
         });
 
-        successList.push({
+        return {
           symbol,
           lastPrice: broksumData.lastPrice,
           tradeDate: broksumData.tradeDate,
           broksumCount: broksumData.broksumList.length,
           sessionId: saveResult.sessionId,
-        });
-
-        console.log(`✅ [Broksum Sukses] ${symbol}: ${broksumData.broksumList.length} broker tercatat`);
-      } catch (err) {
-        console.error(`❌ [Broksum Gagal] ${symbol}:`, err.message);
-        failedList.push({ symbol, error: err.message });
-      }
-
-      if (i < targetSymbols.length - 1) {
-        const delayMs = Math.floor(Math.random() * (3000 - 1500 + 1)) + 1500;
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
-    }
-
-    const durationSeconds = ((Date.now() - startTime) / 1000).toFixed(2);
-    console.log(
-      `\n🏁 [Mode 1 Selesai] Total: ${targetSymbols.length}, Sukses: ${successList.length}, Gagal: ${failedList.length} (${durationSeconds}s)`
-    );
+        };
+      },
+    });
 
     return {
       success: true,
       captureType: 'BROKSUM',
-      durationSeconds: Number(durationSeconds),
-      totalProcessed: targetSymbols.length,
-      successCount: successList.length,
-      failedCount: failedList.length,
-      successList,
-      failedList,
+      ...poolResult,
     };
   } finally {
     if (browser) {
-      await closeBrowserSession(browser, isConnected, isConnected && page ? [page] : []);
+      await closeBrowserSessionFn(browser, isConnected, []);
       console.log(
         isConnected
           ? '🔌 Koneksi Chrome remote debugging [Mode 1] berhasil diputus.'

@@ -519,6 +519,7 @@ export async function ensurePageAuthenticated(page, targetUrl) {
     `Sesi login Stockbit kedaluwarsa atau belum terautentikasi (dialihkan ke: ${currentUrl}). Fallback update cookies otomatis dinonaktifkan; silakan perbarui cookies.json secara manual.`
   );
   authError.isAuthError = true;
+  authError.statusCode = 401;
   throw authError;
 }
 

@@ -1,9 +1,133 @@
 import fsSync from 'fs';
 import path from 'path';
+import { performance } from 'perf_hooks';
 import puppeteer from 'puppeteer';
+import { randomDelay } from '../utils/formatters.js';
 
 export const DEFAULT_SCRAPER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export const HARD_MAX_CONCURRENT_TABS = 4;
+export const DEFAULT_MAX_CONCURRENT_TABS = 4;
+export const BLOCKED_RESOURCE_TYPES = ['image', 'font', 'media'];
+
+/**
+ * Mengklam nilai batas konkurensi agar selalu berada di rentang [min, max].
+ *
+ * @param {unknown} rawValue
+ * @param {Object} [options={}]
+ * @param {number} [options.defaultLimit=DEFAULT_MAX_CONCURRENT_TABS]
+ * @param {number} [options.min=1]
+ * @param {number} [options.max=HARD_MAX_CONCURRENT_TABS]
+ * @returns {number}
+ */
+export function resolveConcurrencyLimit(
+  rawValue,
+  { defaultLimit = DEFAULT_MAX_CONCURRENT_TABS, min = 1, max = HARD_MAX_CONCURRENT_TABS } = {}
+) {
+  if (rawValue === null || rawValue === undefined || String(rawValue).trim() === '') {
+    return defaultLimit;
+  }
+  const parsed = Number(rawValue);
+  if (!Number.isFinite(parsed)) {
+    return defaultLimit;
+  }
+  const floored = Math.floor(parsed);
+  return Math.min(max, Math.max(min, floored));
+}
+
+/**
+ * Membaca MAX_CONCURRENT_TABS secara dinamis (diklamp 1..4, default 4).
+ *
+ * @param {Record<string, string|undefined>} [env=process.env]
+ * @param {number|null} [override=null]
+ * @returns {number}
+ */
+export function getMaxConcurrentTabs(env = process.env, override = null) {
+  return resolveConcurrencyLimit(override ?? env?.MAX_CONCURRENT_TABS, {
+    defaultLimit: DEFAULT_MAX_CONCURRENT_TABS,
+    min: 1,
+    max: HARD_MAX_CONCURRENT_TABS,
+  });
+}
+
+/**
+ * Membaca MAX_STREAM_SYMBOLS secara dinamis (diklamp 1..4 dan dibatasi MAX_CONCURRENT_TABS).
+ *
+ * @param {Record<string, string|undefined>} [env=process.env]
+ * @param {number|null} [override=null]
+ * @returns {number}
+ */
+export function getMaxStreamSymbols(env = process.env, override = null) {
+  const maxTabs = getMaxConcurrentTabs(env);
+  const streamLimit = resolveConcurrencyLimit(override ?? env?.MAX_STREAM_SYMBOLS, {
+    defaultLimit: maxTabs,
+    min: 1,
+    max: HARD_MAX_CONCURRENT_TABS,
+  });
+  return Math.min(streamLimit, maxTabs);
+}
+
+/**
+ * Mengaktifkan pemblokiran resource berat (image, font, media) pada tab Puppeteer.
+ *
+ * @param {import('puppeteer').Page} page
+ * @returns {Promise<void>}
+ */
+export async function enableHeavyResourceBlocking(page) {
+  if (!page || typeof page.setRequestInterception !== 'function') return;
+  await page.setRequestInterception(true);
+  page.on('request', (req) => {
+    if (typeof req.isInterceptResolutionHandled === 'function' && req.isInterceptResolutionHandled()) {
+      return;
+    }
+    const resourceType = typeof req.resourceType === 'function' ? req.resourceType() : '';
+    if (BLOCKED_RESOURCE_TYPES.includes(resourceType)) {
+      Promise.resolve(req.abort()).catch(() => {});
+    } else {
+      Promise.resolve(req.continue()).catch(() => {});
+    }
+  });
+}
+
+/**
+ * Memeriksa apakah error menandakan sesi login kedaluwarsa / tidak valid (HTTP 401).
+ *
+ * @param {any} err
+ * @returns {boolean}
+ */
+export function isSessionAuthError(err) {
+  if (!err) return false;
+  if (err.isAuthError === true || err.statusCode === 401 || err.status === 401) {
+    return true;
+  }
+  const msg = typeof err.message === 'string' ? err.message.toLowerCase() : '';
+  return (
+    msg.includes('/login') ||
+    msg.includes('kedaluwarsa') ||
+    msg.includes('belum terautentikasi')
+  );
+}
+
+/**
+ * Menghasilkan daftar delay kumulatif (ms) untuk staggered start tab paralel.
+ * Tab pertama dimulai langsung (0 ms), tab berikutnya bertahap +500..1000 ms.
+ *
+ * @param {number} count
+ * @param {[number, number]} [rangeMs=[500, 1000]]
+ * @returns {Array<number>}
+ */
+export function buildStaggeredDelays(count, [minMs = 500, maxMs = 1000] = [500, 1000]) {
+  if (!Number.isFinite(count) || count <= 0) return [];
+  const low = Math.max(0, Math.floor(minMs));
+  const high = Math.max(low, Math.floor(maxMs));
+  const delays = [0];
+  for (let i = 1; i < count; i++) {
+    const step = low === high ? low : Math.floor(Math.random() * (high - low + 1)) + low;
+    delays.push(delays[i - 1] + step);
+  }
+  return delays;
+}
 
 /**
  * Menghasilkan argumen launch Chromium/Chrome yang sesuai sistem operasi.
@@ -84,11 +208,17 @@ export async function openBrowserSession({
  * @param {boolean} [options.isConnected=false]
  * @param {{width: number, height: number}|null} [options.viewport]
  * @param {string} [options.userAgent=DEFAULT_SCRAPER_USER_AGENT]
+ * @param {boolean} [options.blockHeavyResources=false]
  * @returns {Promise<import('puppeteer').Page>}
  */
 export async function setupScraperPage(
   browser,
-  { isConnected = false, viewport = { width: 1920, height: 1080 }, userAgent = DEFAULT_SCRAPER_USER_AGENT } = {}
+  {
+    isConnected = false,
+    viewport = { width: 1920, height: 1080 },
+    userAgent = DEFAULT_SCRAPER_USER_AGENT,
+    blockHeavyResources = false,
+  } = {}
 ) {
   const page = await browser.newPage();
   if (!isConnected) {
@@ -99,7 +229,25 @@ export async function setupScraperPage(
       await page.setUserAgent(userAgent);
     }
   }
+  if (blockHeavyResources) {
+    await enableHeavyResourceBlocking(page);
+  }
   return page;
+}
+
+/**
+ * Menutup kumpulan tab Puppeteer secara paralel dengan Promise.allSettled.
+ *
+ * @param {Array<import('puppeteer').Page>} [pages=[]]
+ * @returns {Promise<void>}
+ */
+export async function closePagesCleanly(pages = []) {
+  if (!Array.isArray(pages) || pages.length === 0) return;
+  const validPages = pages.filter(
+    (page) => page && typeof page.close === 'function' && (typeof page.isClosed !== 'function' || !page.isClosed())
+  );
+  if (validPages.length === 0) return;
+  await Promise.allSettled(validPages.map((page) => page.close()));
 }
 
 /**
@@ -111,15 +259,7 @@ export async function setupScraperPage(
  * @returns {Promise<void>}
  */
 export async function closeBrowserSession(browser, isConnected = false, pagesToClose = []) {
-  for (const page of pagesToClose) {
-    if (page && typeof page.isClosed === 'function' && !page.isClosed()) {
-      try {
-        await page.close();
-      } catch {
-        // Abaikan error saat menutup tab sementara
-      }
-    }
-  }
+  await closePagesCleanly(pagesToClose);
 
   if (!browser) return;
 
@@ -134,6 +274,211 @@ export async function closeBrowserSession(browser, isConnected = false, pagesToC
   } catch {
     // Abaikan error saat menutup atau memutus koneksi browser
   }
+}
+
+/**
+ * Menjalankan pool worker tab paralel yang dapat digunakan ulang (Reusable Tab Worker Pool).
+ * Setiap worker membuka tepat 1 tab (dengan staggered start 500-1000 ms), mengonsumsi antrean
+ * emiten secara bersama, mengisolasi error per emiten, membatalkan seluruh worker bila sesi 401,
+ * dan menutup seluruh tab pekerja di blok try...finally.
+ *
+ * @param {Object} options
+ * @param {Array<string>} options.symbols
+ * @param {import('puppeteer').Browser} options.browser
+ * @param {boolean} [options.isConnected=false]
+ * @param {number} [options.maxConcurrency]
+ * @param {{width: number, height: number}|null} [options.viewport]
+ * @param {boolean} [options.blockHeavyResources=true]
+ * @param {[number, number]} [options.staggerRangeMs=[500, 1000]]
+ * @param {[number, number]} [options.betweenTaskDelayRangeMs=[300, 700]]
+ * @param {string} [options.modeLabel='CAPTURE']
+ * @param {number} [options.batchStartTime]
+ * @param {(page: import('puppeteer').Page) => Promise<any>} [options.applyCookiesFn]
+ * @param {Function} [options.setupPageFn=setupScraperPage]
+ * @param {(ctx: {page: import('puppeteer').Page, symbol: string, workerId: number, index: number, total: number}) => Promise<any>} options.processSymbol
+ * @returns {Promise<Object>}
+ */
+export async function runParallelTabWorkerPool({
+  symbols = [],
+  browser,
+  isConnected = false,
+  maxConcurrency = getMaxConcurrentTabs(),
+  viewport = { width: 1920, height: 1080 },
+  blockHeavyResources = true,
+  staggerRangeMs = [500, 1000],
+  betweenTaskDelayRangeMs = [300, 700],
+  modeLabel = 'CAPTURE',
+  batchStartTime = null,
+  applyCookiesFn = null,
+  setupPageFn = setupScraperPage,
+  processSymbol,
+}) {
+  if (typeof processSymbol !== 'function') {
+    throw new Error('processSymbol callback wajib disediakan untuk runParallelTabWorkerPool');
+  }
+
+  const effectiveBatchStart = typeof batchStartTime === 'number' ? batchStartTime : performance.now();
+  const uniqueSymbols = Array.from(
+    new Set(
+      (Array.isArray(symbols) ? symbols : [])
+        .map((s) => (typeof s === 'string' ? s.toUpperCase().trim() : ''))
+        .filter(Boolean)
+    )
+  );
+
+  const clampedMax = resolveConcurrencyLimit(maxConcurrency, {
+    defaultLimit: getMaxConcurrentTabs(),
+    min: 1,
+    max: HARD_MAX_CONCURRENT_TABS,
+  });
+  const workerCount = uniqueSymbols.length === 0 ? 0 : Math.min(clampedMax, uniqueSymbols.length);
+
+  const workerPages = [];
+  const successList = [];
+  const failedList = [];
+  let queueIndex = 0;
+  let abortedAuthError = null;
+
+  const staggerDelays = buildStaggeredDelays(workerCount, staggerRangeMs);
+
+  const runWorker = async (workerId, staggerDelayMs) => {
+    if (staggerDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, staggerDelayMs));
+    }
+    if (abortedAuthError) return;
+
+    let page;
+    try {
+      page = await setupPageFn(browser, {
+        isConnected,
+        viewport,
+        blockHeavyResources,
+      });
+      workerPages.push(page);
+
+      if (!isConnected && typeof applyCookiesFn === 'function') {
+        await applyCookiesFn(page);
+      }
+    } catch (initErr) {
+      if (isSessionAuthError(initErr)) {
+        initErr.isAuthError = true;
+        initErr.statusCode = 401;
+        if (!abortedAuthError) {
+          abortedAuthError = initErr;
+          await closePagesCleanly(workerPages);
+        }
+        return;
+      }
+      console.error(`❌ [Worker #${workerId}] Gagal inisialisasi tab pekerja:`, initErr.message);
+      return;
+    }
+
+    while (!abortedAuthError) {
+      const currentIndex = queueIndex;
+      if (currentIndex >= uniqueSymbols.length) {
+        break;
+      }
+      queueIndex++;
+
+      const symbol = uniqueSymbols[currentIndex];
+      const symbolStart = performance.now();
+      console.log(`🔎 [Worker #${workerId}] [${currentIndex + 1}/${uniqueSymbols.length}] Memproses ${symbol}...`);
+
+      try {
+        const result = await processSymbol({
+          page,
+          symbol,
+          workerId,
+          index: currentIndex,
+          total: uniqueSymbols.length,
+        });
+
+        const elapsedMs = performance.now() - symbolStart;
+        const durationMs = Math.round(elapsedMs);
+        const durationSeconds = Number((elapsedMs / 1000).toFixed(2));
+
+        successList.push({
+          ...result,
+          symbol,
+          durationMs,
+          durationSeconds,
+        });
+
+        console.log(
+          `✅ [Worker #${workerId}] ${symbol} berhasil dicatat ke DB (sessionId: ${result?.sessionId ?? '-'}) dalam ${durationSeconds.toFixed(2)} detik`
+        );
+      } catch (err) {
+        const elapsedMs = performance.now() - symbolStart;
+        const durationMs = Math.round(elapsedMs);
+        const durationSeconds = Number((elapsedMs / 1000).toFixed(2));
+
+        if (isSessionAuthError(err)) {
+          err.isAuthError = true;
+          err.statusCode = 401;
+          if (!abortedAuthError) {
+            abortedAuthError = err;
+            console.warn(
+              `⚠️ [Worker #${workerId}] Sesi Stockbit kedaluwarsa (401) saat memproses ${symbol}. Membatalkan seluruh worker...`
+            );
+            await closePagesCleanly(workerPages);
+          }
+          break;
+        }
+
+        if (abortedAuthError) {
+          break;
+        }
+
+        console.error(`❌ [Worker #${workerId}] [${modeLabel} Gagal] ${symbol}: ${err.message}`);
+        failedList.push({
+          symbol,
+          error: err.message,
+          durationMs,
+          durationSeconds,
+        });
+      }
+
+      if (!abortedAuthError && queueIndex < uniqueSymbols.length && betweenTaskDelayRangeMs?.[1] > 0) {
+        await randomDelay(betweenTaskDelayRangeMs[0], betweenTaskDelayRangeMs[1]);
+      }
+    }
+  };
+
+  try {
+    if (workerCount > 0) {
+      await Promise.allSettled(
+        Array.from({ length: workerCount }, (_, idx) => runWorker(idx + 1, staggerDelays[idx] || 0))
+      );
+    }
+  } finally {
+    await closePagesCleanly(workerPages);
+  }
+
+  if (abortedAuthError) {
+    throw abortedAuthError;
+  }
+
+  const totalElapsedMs = performance.now() - effectiveBatchStart;
+  const totalDurationMs = Math.round(totalElapsedMs);
+  const durationSeconds = Number((totalElapsedMs / 1000).toFixed(2));
+  const avgDurationPerSymbolSeconds =
+    uniqueSymbols.length > 0 ? Number((totalElapsedMs / 1000 / uniqueSymbols.length).toFixed(2)) : 0;
+
+  console.log(
+    `\n🏁 [${modeLabel}] Selesai ${successList.length}/${uniqueSymbols.length} emiten menggunakan ${workerCount} tab paralel dalam ${durationSeconds.toFixed(2)} detik (rata-rata ${avgDurationPerSymbolSeconds.toFixed(2)} detik/emiten)`
+  );
+
+  return {
+    concurrencyUsed: workerCount,
+    totalDurationMs,
+    durationSeconds,
+    avgDurationPerSymbolSeconds,
+    totalProcessed: uniqueSymbols.length,
+    successCount: successList.length,
+    failedCount: failedList.length,
+    successList,
+    failedList,
+  };
 }
 
 /**

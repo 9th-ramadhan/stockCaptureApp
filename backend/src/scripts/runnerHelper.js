@@ -75,6 +75,29 @@ export function isPastClosingTime(date = new Date()) {
 }
 
 /**
+ * Memformat ringkasan hasil eksekusi batch (jumlah tab paralel, waktu total, dan rata-rata/emiten).
+ *
+ * @param {Object|null|undefined} result
+ * @returns {string}
+ */
+export function formatBatchExecutionSummary(result) {
+  if (!result || typeof result !== 'object') {
+    return 'Selesai';
+  }
+  const total = result.totalProcessed ?? 0;
+  const success = result.successCount ?? 0;
+  const failed = result.failedCount ?? 0;
+  const tabs = result.concurrencyUsed ?? 1;
+  const durationStr =
+    typeof result.durationSeconds === 'number' ? `${result.durationSeconds.toFixed(2)}s` : `${result.durationSeconds ?? '-'}s`;
+  const avgStr =
+    typeof result.avgDurationPerSymbolSeconds === 'number'
+      ? `, rata-rata ${result.avgDurationPerSymbolSeconds.toFixed(2)}s/emiten`
+      : '';
+  return `Total: ${total}, Sukses: ${success}, Gagal: ${failed} | Tab Paralel: ${tabs} | Waktu: ${durationStr}${avgStr}`;
+}
+
+/**
  * Template eksekutor task runner hybrid:
  * Mencoba memanggil endpoint REST API terlebih dahulu jika Express menyala,
  * atau beralih otomatis ke eksekusi mandiri (in-process) jika Express offline.
@@ -114,9 +137,7 @@ export async function executeHybridTask({
       });
       const data = await res.json();
       if (res.ok) {
-        writeLog(
-          `✅ Eksekusi API Berhasil! Total: ${data.data?.totalProcessed || 0}, Sukses: ${data.data?.successCount || 0}, Gagal: ${data.data?.failedCount || 0}`
-        );
+        writeLog(`✅ Eksekusi API Berhasil! ${formatBatchExecutionSummary(data.data)}`);
         executedViaApi = true;
         process.exit(0);
       } else {
@@ -135,9 +156,7 @@ export async function executeHybridTask({
       const pool = (await import('../config/db.js')).default;
       const result = await inProcessFn();
       if (result) {
-        writeLog(
-          `✅ Eksekusi Mandiri Selesai! Total: ${result.totalProcessed ?? '-'}, Sukses: ${result.successCount ?? '-'}, Gagal: ${result.failedCount ?? '-'} (${result.durationSeconds ?? '-'}s)`
-        );
+        writeLog(`✅ Eksekusi Mandiri Selesai! ${formatBatchExecutionSummary(result)}`);
       } else {
         writeLog(`✅ Eksekusi Mandiri Selesai!`);
       }
