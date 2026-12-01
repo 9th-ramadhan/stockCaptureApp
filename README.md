@@ -1,49 +1,76 @@
 # 📊 Stock Capture App
 
-Aplikasi otomatisasi untuk mengambil (*scrape*), mencatat, dan menganalisis data pasar modal Indonesia dari **Stockbit** dengan arsitektur terpisah:
-1. **Streaming Real-Time Orderbook (Mode 2):** Menangkap antrean 10 level Bid/Offer via **Chrome DevTools Protocol (CDP) WebSocket** dengan *sampling interval* & throttling 30 detik selama jam bursa BEI (`09:55–17:16 WITA`).
-2. **Capture Broker Summary Harian (Mode 1):** Ekstraksi batch rekapitulasi data broker transaksi harian (Buyer & Seller) secara otomatis setiap sore (`17:25 WITA`) ke database MySQL secara transaksional.
+Monorepo full-stack untuk otomatisasi pengambilan data (*scraping*), streaming real-time, penyimpanan MySQL, dan pemantauan pasar modal Indonesia (BEI) dari **Stockbit**.
+
+---
+
+## ✨ Ringkasan Arsitektur
+
+1. **Streaming Real-Time Orderbook (Mode 2 — CDP WebSocket + SSE):**
+   - Menangkap antrean Bid/Offer 10 level via **Chrome DevTools Protocol (CDP) WebSocket** (`Network.webSocketFrameReceived`) dengan dukungan DOM reader fallback (maks. 4 tab paralel selama jam bursa `09:55–17:16 WITA`).
+   - **Push Latensi Minimal (SSE):** Pembaruan `latestOrderbookMap` dipancarkan instan via `EventEmitter` dengan *micro-throttle* `250 ms` ke endpoint `GET /api/stream/orderbook/live` sehingga frontend langsung menampilkan tick tanpa menunggu siklus simpan database.
+   - **Staging & ETL Ringkasan Sesi:** Buffer snapshot di-flush setiap `30 detik` ke `stg_orderbook_entries`, lalu diagregasi ke `orderbook_session_summaries` + `TRUNCATE` staging saat finalisasi.
+2. **Capture Broker Summary Harian & Historis (Mode 1):**
+   - Ekstraksi batch rekapitulasi broker (Buyer, Seller, & Net) untuk tanggal harian maupun rentang tanggal historis (`startDate`–`endDate`, otomatis melewati akhir pekan/hari libur) secara paralel ke MySQL.
+3. **Frontend Monitor 3-Tab (React + Vite):**
+   - Antarmuka web ringan dengan tabel angka `tabular-nums`, kontrol stream Orderbook live via `EventSource`, trigger & inspeksi Broker Summary, serta riwayat ringkasan sesi & snapshot Orderbook.
+
+```
+Stockbit (WebSocket & API)
+   │
+   ▼ Puppeteer / CDP (maks. 4 tab paralel)
+Backend (Node.js + Express)
+   ├──► EventEmitter (250 ms micro-throttle) ──► SSE (/api/stream/orderbook/live) ──► Frontend (React + Vite)
+   └──► MySQL Pool (30s Staging Flush / Batch Broksum) ──► stock_capture_db
+```
 
 ---
 
 ## 📂 Struktur Repositori
 
-- **[`backend/`](file:///d:/UserData/user/Code/stockCaptureApp/backend/README.md):**
-  Layanan backend berbasis **Node.js**, **Express.js (ES Modules)**, **Puppeteer (CDP WebSocket)**, dan **MySQL (`mysql2/promise`)**.
-  - Dual Engine: Real-time Orderbook streaming & Batch Broker Summary.
-  - REST API untuk kontrol streaming (`/api/stream/orderbook/start`, `/stop`, `/status`) dan ekstraksi Broksum (`/api/capture/broksum`).
-  - Integrasi Windows Task Scheduler (09:55 WITA untuk Orderbook, 17:25 WITA untuk Broker Summary).
-  - Skema database dengan penanda sesi bursa BEI (`SESSION_1`, `SESSION_2`, `POST_CLOSING`, `AFTER_HOURS`) dan kalkulasi akumulasi/distribusi otomatis.
-  - *Silakan baca [backend/README.md](file:///d:/UserData/user/Code/stockCaptureApp/backend/README.md) untuk dokumentasi lengkap konfigurasi, API, skema database, dan task scheduler.*
-
-- **`frontend/`:**
-  Aplikasi web antarmuka pengguna untuk menampilkan visualisasi data pergerakan emiten, antrean orderbook, dan analisis akumulasi/distribusi broker.
+- **[`backend/`](./backend/README.md):**
+  Layanan API, engine Puppeteer CDP, EventEmitter/SSE, MySQL connection pool, migrasi database, Windows Task Scheduler scripts, dan test suite (`node --test`).
+- **[`frontend/`](./frontend/README.md):**
+  Aplikasi web React 19 + Vite 8 dengan 3 tab utama (**Live Orderbook**, **Broker Summary**, **Riwayat & Ringkasan Orderbook**) menggunakan Axios dan `EventSource` SSE.
 
 ---
 
-## ⚡ Perintah Cepat (Backend)
+## ⚡ Quick Start (Full-Stack)
 
+### 1. Menjalankan Backend
 ```powershell
 cd backend
-
-# Pasang dependensi
 npm install
-
-# Setup env dan migrasi database
 cp .env.example .env
 npm run db:migrate
-
-# Jalankan server Express
 npm run dev
+```
+Server API & SSE berjalan di `http://localhost:5000`.
 
-# Jalankan stream Orderbook manual
-npm run stream:orderbook
+### 2. Menjalankan Frontend
+```powershell
+cd frontend
+npm install
+cp .env.example .env
+npm run dev
+```
+Dashboard monitoring berjalan di `http://localhost:5173`.
 
-# Jalankan capture Broker Summary manual
-npm run capture:broksum
+### 3. Verifikasi & Pengujian
+```powershell
+# Unit & Feature test backend (88 tests)
+cd backend
+npm test
+
+# Lint & Production Build frontend
+cd ../frontend
+npm run lint
+npm run build
 ```
 
 ---
 
 ## 📖 Dokumentasi Lengkap
-👉 **Buka [Dokumentasi Lengkap Backend (backend/README.md)](file:///d:/UserData/user/Code/stockCaptureApp/backend/README.md)**
+
+- 👉 **[Dokumentasi Backend (`backend/README.md`)](./backend/README.md)** — Konfigurasi `.env`, skema database, autentikasi Chrome/cookies, spesifikasi REST API & SSE, Windows Task Scheduler, dan pengujian.
+- 👉 **[Dokumentasi Frontend (`frontend/README.md`)](./frontend/README.md)** — Konfigurasi `VITE_API_BASE_URL`, arsitektur SSE `EventSource`, dan panduan 3 tab monitoring.
