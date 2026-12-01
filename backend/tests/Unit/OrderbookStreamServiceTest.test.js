@@ -196,4 +196,45 @@ describe('OrderbookStreamServiceTest (Unit)', () => {
       console.warn = origWarn;
     }
   });
+
+  it('stopRealtimeOrderbookStream dengan finalizeStaging: true harus memanggil finalizeOrderbookStagingFn', async () => {
+    const mock = createStreamMockBrowser();
+    let finalizeArgs = null;
+
+    await startRealtimeOrderbookStream(['BBCA'], {
+      intervalMs: 60000,
+      _deps: {
+        findChromeExecutableFn: () => undefined,
+        openBrowserSessionFn: async () => ({ browser: mock.browser, isConnected: true }),
+        extractOrderbookFromPageFn: async () => null,
+        saveOrderbookToStagingFn: async () => ({ insertedRows: 0 }),
+        staggerRangeMs: [0, 0],
+        settleDelayMs: 0,
+      },
+    });
+
+    const stopRes = await stopRealtimeOrderbookStream('MARKET_CLOSED', {
+      finalizeStaging: true,
+      truncateAfterCommit: true,
+      _deps: {
+        extractOrderbookFromPageFn: async () => null,
+        finalizeOrderbookStagingFn: async (opts) => {
+          finalizeArgs = opts;
+          return {
+            success: true,
+            stagingRowsProcessed: 20,
+            summaryGroupsUpserted: 1,
+            isTruncated: true,
+            durationMs: 12,
+            durationSeconds: 0.01,
+          };
+        },
+      },
+    });
+
+    assert.strictEqual(stopRes.status, 'stopped');
+    assert.deepStrictEqual(finalizeArgs, { truncateAfterCommit: true });
+    assert.strictEqual(stopRes.stagingFinalization.isTruncated, true);
+    assert.strictEqual(stopRes.stagingFinalization.summaryGroupsUpserted, 1);
+  });
 });

@@ -1,5 +1,5 @@
 import { performance } from 'perf_hooks';
-import { saveStockCapture } from '../models/stockModel.js';
+import { saveOrderbookToStaging, finalizeOrderbookStaging } from '../models/stockModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import { parseAbbreviatedNumber } from '../utils/formatters.js';
 import {
@@ -141,9 +141,11 @@ export async function flushDirtyOrderbooksToDb({ _deps = {} } = {}) {
 
   const {
     extractOrderbookFromPageFn = extractOrderbookFromPage,
-    saveStockCaptureFn = saveStockCapture,
+    saveOrderbookToStagingFn = null,
+    saveStockCaptureFn = null,
     getMarketSessionFn = getMarketSession,
   } = _deps;
+  const persistOrderbookFn = saveOrderbookToStagingFn || saveStockCaptureFn || saveOrderbookToStaging;
 
   streamingState.isFlushing = true;
   const flushStart = performance.now();
@@ -211,7 +213,7 @@ export async function flushDirtyOrderbooksToDb({ _deps = {} } = {}) {
       entriesToSave.map(async (entry) => {
         try {
           const marketSession = getMarketSessionFn();
-          await saveStockCaptureFn({
+          await persistOrderbookFn({
             stockCode: entry.symbol,
             lastPrice: entry.lastPrice,
             priceChangePct: entry.priceChangePct,
@@ -226,7 +228,7 @@ export async function flushDirtyOrderbooksToDb({ _deps = {} } = {}) {
           streamingState.totalSessionsSaved++;
           savedSymbols.push(entry.symbol);
         } catch (err) {
-          console.error(`❌ [Stream Flush Error] Gagal menyimpan Orderbook ${entry.symbol}:`, err.message);
+          console.error(`❌ [Stream Flush Error] Gagal menyimpan Orderbook ${entry.symbol} ke staging:`, err.message);
         }
       })
     );
@@ -242,7 +244,7 @@ export async function flushDirtyOrderbooksToDb({ _deps = {} } = {}) {
       streamingState.lastFlushTime = new Date().toISOString();
 
       console.log(
-        `💾 [Flush #${streamingState.flushCount}] ${savedSymbols.length} emiten (${savedSymbols.join(', ')}) berhasil dicatat ke DB dalam ${flushDurationSeconds.toFixed(2)} detik`
+        `💾 [Flush #${streamingState.flushCount}] ${savedSymbols.length} emiten (${savedSymbols.join(', ')}) berhasil dicatat ke Staging DB dalam ${flushDurationSeconds.toFixed(2)} detik`
       );
 
       return {
@@ -290,9 +292,11 @@ export function checkMarketClosingTime() {
 
   if (isWeekend || isOutsideTradingHours) {
     console.log(
-      `⏰ [Stream] Di luar jam perdagangan bursa (${isWeekend ? 'Akhir Pekan' : 'Sebelum 09:55 atau Lewat 17:16 WITA'}). Menghentikan streaming secara otomatis...`
+      `⏰ [Stream] Di luar jam perdagangan bursa (${isWeekend ? 'Akhir Pekan' : 'Sebelum 09:55 atau Lewat 17:16 WITA'}). Menghentikan streaming & memfinalisasi staging secara otomatis...`
     );
-    stopRealtimeOrderbookStream('MARKET_CLOSED');
+    stopRealtimeOrderbookStream('MARKET_CLOSED', { finalizeStaging: true, truncateAfterCommit: true }).catch((err) => {
+      console.error('❌ Gagal menghentikan/finalisasi stream saat tutup bursa:', err.message);
+    });
   }
 }
 
@@ -565,17 +569,34 @@ export async function startRealtimeOrderbookStream(
  * Menghentikan layanan streaming real-time Orderbook secara aman (Graceful Shutdown)
  * @param {string} [reason='MANUAL']
  * @param {Object} [options={}]
+ * @param {boolean} [options.finalizeStaging=false]
+ * @param {boolean} [options.truncateAfterCommit=true]
  * @param {Object} [options._deps={}]
  */
-export async function stopRealtimeOrderbookStream(reason = 'MANUAL', { _deps = {} } = {}) {
+export async function stopRealtimeOrderbookStream(
+  reason = 'MANUAL',
+  { finalizeStaging = false, truncateAfterCommit = true, _deps = {} } = {}
+) {
+  const {
+    closeBrowserSessionFn = closeBrowserSession,
+    finalizeOrderbookStagingFn = finalizeOrderbookStaging,
+  } = _deps;
+
   if (!streamingState.isRunning) {
+    if (finalizeStaging) {
+      const stagingFinalization = await finalizeOrderbookStagingFn({ truncateAfterCommit });
+      return {
+        status: 'not_running',
+        message: 'Streaming tidak sedang berjalan',
+        stagingFinalization,
+      };
+    }
     return {
       status: 'not_running',
       message: 'Streaming tidak sedang berjalan',
     };
   }
 
-  const { closeBrowserSessionFn = closeBrowserSession } = _deps;
   console.log(`🛑 Menghentikan Real-Time Orderbook Stream (Alasan: ${reason})...`);
 
   // Bersihkan interval timer
@@ -588,10 +609,10 @@ export async function stopRealtimeOrderbookStream(reason = 'MANUAL', { _deps = {
     streamingState.marketCheckTimer = null;
   }
 
-  // Flush data tersisa ke database (lewati jika gagal startup atau sesi 401)
+  // Flush data tersisa ke database staging (lewati jika gagal startup atau sesi 401)
   if (reason !== 'START_ERROR' && reason !== 'AUTH_ERROR') {
     try {
-      console.log('💾 Menyimpan sisa buffer terakhir ke database...');
+      console.log('💾 Menyimpan sisa buffer terakhir ke Staging DB...');
       await flushDirtyOrderbooksToDb({ _deps });
     } catch (err) {
       console.error('Gagal menyimpan sisa buffer:', err.message);
@@ -621,6 +642,14 @@ export async function stopRealtimeOrderbookStream(reason = 'MANUAL', { _deps = {
   streamingState.isFlushing = false;
   console.log('✅ Real-Time Orderbook Stream berhasil dihentikan secara bersih.');
 
+  let stagingFinalization = null;
+  if (finalizeStaging && reason !== 'START_ERROR' && reason !== 'AUTH_ERROR') {
+    stagingFinalization = await finalizeOrderbookStagingFn({ truncateAfterCommit });
+    console.log(
+      `📦 [ETL Finalize] ${stagingFinalization.stagingRowsProcessed} baris staging -> ${stagingFinalization.summaryGroupsUpserted} ringkasan sesi (Truncated: ${stagingFinalization.isTruncated}) dalam ${stagingFinalization.durationSeconds}s`
+    );
+  }
+
   return {
     status: 'stopped',
     message: 'Layanan streaming Orderbook telah dihentikan',
@@ -628,6 +657,7 @@ export async function stopRealtimeOrderbookStream(reason = 'MANUAL', { _deps = {
     totalSessionsSaved: streamingState.totalSessionsSaved,
     lastFlushTime: streamingState.lastFlushTime,
     lastFlushDurationMs: streamingState.lastFlushDurationMs,
+    ...(stagingFinalization ? { stagingFinalization } : {}),
   };
 }
 

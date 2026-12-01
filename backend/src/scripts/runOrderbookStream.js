@@ -57,11 +57,22 @@ async function run() {
         // Monitor loop hingga jam tutup bursa tercapai
         const checkInterval = setInterval(async () => {
           if (isPastClosingTime()) {
-            writeLog('⏰ Waktu penutupan bursa tercapai (17:16 WITA). Memanggil stop streaming...');
+            writeLog('⏰ Waktu penutupan bursa tercapai (17:16 WITA). Memanggil stop streaming & finalisasi staging...');
             clearInterval(checkInterval);
             try {
-              await fetch(stopUrl, { method: 'POST' });
-              writeLog('✅ Layanan streaming berhasil dihentikan via API.');
+              const stopRes = await fetch(stopUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ finalizeStaging: true, truncateAfterCommit: true }),
+              });
+              const stopJson = await stopRes.json().catch(() => ({}));
+              const fin = stopJson?.data?.stagingFinalization;
+              if (fin) {
+                writeLog(
+                  `📦 [ETL Finalize API] ${fin.stagingRowsProcessed} baris staging -> ${fin.summaryGroupsUpserted} ringkasan sesi (Truncated: ${fin.isTruncated}) dalam ${fin.durationSeconds}s`
+                );
+              }
+              writeLog('✅ Layanan streaming berhasil dihentikan & staging difinalisasi via API.');
             } catch (stopErr) {
               writeLog(`⚠️ Gagal memanggil stop API: ${stopErr.message}`);
             }
@@ -112,9 +123,18 @@ async function run() {
 
       const checkInterval = setInterval(async () => {
         if (isPastClosingTime()) {
-          writeLog('⏰ Waktu penutupan bursa tercapai (17:16 WITA). Menghentikan streaming mandiri...');
+          writeLog('⏰ Waktu penutupan bursa tercapai (17:16 WITA). Menghentikan streaming mandiri & finalisasi staging...');
           clearInterval(checkInterval);
-          await stopRealtimeOrderbookStream('MARKET_CLOSING_TIME');
+          const stopRes = await stopRealtimeOrderbookStream('MARKET_CLOSING_TIME', {
+            finalizeStaging: true,
+            truncateAfterCommit: true,
+          });
+          const fin = stopRes?.stagingFinalization;
+          if (fin) {
+            writeLog(
+              `📦 [ETL Finalize Mandiri] ${fin.stagingRowsProcessed} baris staging -> ${fin.summaryGroupsUpserted} ringkasan sesi (Truncated: ${fin.isTruncated}) dalam ${fin.durationSeconds}s`
+            );
+          }
           await pool.end();
           writeLog('🔒 Pool database ditutup. Selesai.');
           process.exit(0);

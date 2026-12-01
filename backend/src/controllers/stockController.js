@@ -7,12 +7,16 @@ import {
   startRealtimeOrderbookStream,
   stopRealtimeOrderbookStream,
   getRealtimeOrderbookStatus,
+  validateAndResolveDateRange,
 } from '../services/puppeteerService.js';
 import {
   saveStockCapture,
   getSessions,
   getSessionDetail,
+  finalizeOrderbookStaging,
+  getOrderbookSummaries,
 } from '../models/stockModel.js';
+import { isValidSqlDate } from '../utils/formatters.js';
 
 /**
  * Controller: Menjalankan capture snapshot Orderbook terakhir (Fallback di luar jam bursa / On-Demand)
@@ -43,19 +47,24 @@ export async function handleCaptureOrderbook(req, res, next) {
 }
 
 /**
- * Controller: Menjalankan capture khusus Broker Summary (Mode 1 Batch Harian)
+ * Controller: Menjalankan capture khusus Broker Summary (Mode 1 Batch Harian & Historis)
  * POST /api/capture/broksum
  */
 export async function handleCaptureBroksum(req, res, next) {
   try {
-    const { symbols, limit, headless = true } = req.body || {};
+    const { symbols, limit, headless = true, startDate = null, endDate = null } = req.body || {};
     console.log('📥 Menerima permintaan POST /api/capture/broksum...');
+
+    // Validasi awal rentang tanggal agar mengembalikan HTTP 400 sebelum membuka browser
+    validateAndResolveDateRange({ startDate, endDate });
 
     const result = await captureBrokerSummaryOnly(
       Array.isArray(symbols) && symbols.length > 0 ? symbols : [],
       {
         limit: limit ? Number(limit) : null,
         headless: headless !== false,
+        startDate,
+        endDate,
       }
     );
 
@@ -65,7 +74,7 @@ export async function handleCaptureBroksum(req, res, next) {
       data: result,
     });
   } catch (error) {
-    error.customMessage = 'Gagal menjalankan capture Broker Summary';
+    error.customMessage = error.statusCode === 400 ? error.message : 'Gagal menjalankan capture Broker Summary';
     next(error);
   }
 }
@@ -105,8 +114,12 @@ export async function handleStartOrderbookStream(req, res, next) {
  */
 export async function handleStopOrderbookStream(req, res, next) {
   try {
-    console.log('📥 Menerima permintaan POST /api/stream/orderbook/stop...');
-    const result = await stopRealtimeOrderbookStream('API_REQUEST');
+    const { finalizeStaging = false, truncateAfterCommit = true } = req.body || {};
+    console.log(`📥 Menerima permintaan POST /api/stream/orderbook/stop (finalizeStaging: ${Boolean(finalizeStaging)})...`);
+    const result = await stopRealtimeOrderbookStream('API_REQUEST', {
+      finalizeStaging: Boolean(finalizeStaging),
+      truncateAfterCommit: truncateAfterCommit !== false,
+    });
 
     return res.status(200).json({
       status: 'success',
@@ -114,6 +127,75 @@ export async function handleStopOrderbookStream(req, res, next) {
     });
   } catch (error) {
     error.customMessage = 'Gagal menghentikan layanan streaming Orderbook';
+    next(error);
+  }
+}
+
+/**
+ * Controller: Memicu agregasi staging Orderbook ke orderbook_session_summaries & truncate aman
+ * POST /api/orderbook/staging/finalize
+ */
+export async function handleFinalizeOrderbookStaging(req, res, next) {
+  try {
+    const { truncateAfterCommit = true } = req.body || {};
+    console.log(`📥 Menerima permintaan POST /api/orderbook/staging/finalize (truncateAfterCommit: ${truncateAfterCommit !== false})...`);
+    const result = await finalizeOrderbookStaging({
+      truncateAfterCommit: truncateAfterCommit !== false,
+    });
+
+    return res.status(200).json({
+      status: 'success',
+      message: 'Finalisasi staging Orderbook selesai',
+      data: result,
+    });
+  } catch (error) {
+    error.customMessage = 'Gagal memfinalisasi staging Orderbook';
+    next(error);
+  }
+}
+
+/**
+ * Controller: Mengambil daftar ringkasan sesi Orderbook permanen
+ * GET /api/orderbook/summaries
+ */
+export async function handleGetOrderbookSummaries(req, res, next) {
+  try {
+    const { stockCode = null, startDate = null, endDate = null, limit = 50, offset = 0 } = req.query || {};
+
+    if (startDate && !isValidSqlDate(String(startDate))) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Parameter query startDate harus berformat YYYY-MM-DD yang valid.',
+      });
+    }
+    if (endDate && !isValidSqlDate(String(endDate))) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Parameter query endDate harus berformat YYYY-MM-DD yang valid.',
+      });
+    }
+    if (startDate && endDate && String(startDate).trim() > String(endDate).trim()) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Parameter startDate tidak boleh lebih besar dari endDate.',
+      });
+    }
+
+    const summaries = await getOrderbookSummaries({
+      stockCode: stockCode ? String(stockCode).trim().toUpperCase() : null,
+      startDate: startDate ? String(startDate).trim() : null,
+      endDate: endDate ? String(endDate).trim() : null,
+      limit: Number(limit) || 50,
+      offset: Number(offset) || 0,
+    });
+
+    return res.status(200).json({
+      status: 'success',
+      data: summaries,
+      count: summaries.length,
+    });
+  } catch (error) {
+    error.customMessage = 'Gagal mengambil ringkasan sesi Orderbook';
     next(error);
   }
 }

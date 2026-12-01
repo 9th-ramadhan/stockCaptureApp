@@ -322,6 +322,7 @@ export function formatParallelBatchLog({
  * @param {number} [options.batchStartTime]
  * @param {string|null} [options.startedAt]
  * @param {boolean} [options.logSummary=true]
+ * @param {boolean} [options.suppressPerSymbolLog=false]
  * @param {(page: import('puppeteer').Page) => Promise<any>} [options.applyCookiesFn]
  * @param {Function} [options.setupPageFn=setupScraperPage]
  * @param {(ctx: {page: import('puppeteer').Page, symbol: string, workerId: number, index: number, total: number}) => Promise<any>} options.processSymbol
@@ -340,6 +341,7 @@ export async function runParallelTabWorkerPool({
   batchStartTime = null,
   startedAt = null,
   logSummary = true,
+  suppressPerSymbolLog = false,
   applyCookiesFn = null,
   setupPageFn = setupScraperPage,
   processSymbol,
@@ -436,9 +438,11 @@ export async function runParallelTabWorkerPool({
           durationSeconds,
         });
 
-        console.log(
-          `✅ [Worker #${workerId}] ${symbol} berhasil dicatat ke DB (sessionId: ${result?.sessionId ?? '-'}) dalam ${durationSeconds.toFixed(2)} detik`
-        );
+        if (!suppressPerSymbolLog) {
+          console.log(
+            `✅ [Worker #${workerId}] ${symbol} berhasil dicatat ke DB (sessionId: ${result?.sessionId ?? '-'}) dalam ${durationSeconds.toFixed(2)} detik`
+          );
+        }
       } catch (err) {
         const elapsedMs = performance.now() - symbolStart;
         const durationMs = Math.round(elapsedMs);

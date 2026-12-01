@@ -96,6 +96,7 @@ Backend service berbasis **Node.js**, **Express.js (ES Modules)**, **Puppeteer**
 backend/
 ├── database/
 │   ├── 02_alter_realtime_support.sql  # Migrasi incremental (market_session & index)
+│   ├── 03_staging_and_summary.sql     # Migrasi tabel staging Orderbook & ringkasan sesi
 │   ├── migrate.js                     # Runner migrasi otomatis
 │   └── schema.sql                     # Skema dasar DDL lengkap
 ├── logs/
@@ -240,6 +241,52 @@ CREATE TABLE broker_summaries (
 );
 ```
 
+### 4. `stg_orderbook_entries` (Staging Streaming Real-Time)
+Tabel *flat/denormalized* **tanpa Foreign Key** ke `capture_sessions` untuk menampung flush streaming 30 detik agar aman di-`TRUNCATE` setelah ETL finalisasi.
+```sql
+CREATE TABLE stg_orderbook_entries (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    stock_code VARCHAR(10) NOT NULL,
+    trade_date DATE NOT NULL,
+    market_session ENUM('SESSION_1', 'SESSION_2', 'POST_CLOSING', 'AFTER_HOURS') NOT NULL,
+    last_price INT UNSIGNED DEFAULT NULL,
+    price_change_pct DECIMAL(6, 2) DEFAULT NULL,
+    level_order TINYINT UNSIGNED NOT NULL,
+    bid_freq INT UNSIGNED DEFAULT 0,
+    bid_lot BIGINT UNSIGNED DEFAULT 0,
+    bid_price INT UNSIGNED DEFAULT NULL,
+    offer_price INT UNSIGNED DEFAULT NULL,
+    offer_lot BIGINT UNSIGNED DEFAULT 0,
+    offer_freq INT UNSIGNED DEFAULT 0,
+    captured_at DATETIME NOT NULL,
+    INDEX idx_stg_agg (stock_code, trade_date, market_session, captured_at)
+);
+```
+
+### 5. `orderbook_session_summaries` (Tabel Permanen Agregasi Sesi)
+Menyimpan ringkasan OHLC, rata-rata spread, rata-rata total lot bid/offer, rasio bid/offer, dan jumlah snapshot per `(stock_code, trade_date, market_session)`.
+```sql
+CREATE TABLE orderbook_session_summaries (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    stock_code VARCHAR(10) NOT NULL,
+    trade_date DATE NOT NULL,
+    market_session ENUM('SESSION_1', 'SESSION_2', 'POST_CLOSING', 'AFTER_HOURS') NOT NULL,
+    open_price INT UNSIGNED DEFAULT NULL,
+    high_price INT UNSIGNED DEFAULT NULL,
+    low_price INT UNSIGNED DEFAULT NULL,
+    close_price INT UNSIGNED DEFAULT NULL,
+    avg_spread DECIMAL(10, 2) DEFAULT 0.00,
+    avg_total_bid_lot DECIMAL(18, 2) DEFAULT 0.00,
+    avg_total_offer_lot DECIMAL(18, 2) DEFAULT 0.00,
+    bid_offer_ratio DECIMAL(8, 4) DEFAULT 0.0000,
+    snapshot_count INT UNSIGNED DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_ob_summary (stock_code, trade_date, market_session),
+    INDEX idx_ob_summary_date (trade_date, stock_code)
+);
+```
+
 ---
 
 ## 🍪 Manajemen Sesi & Autentikasi Stockbit
@@ -312,7 +359,14 @@ Memulai streaming antrean Orderbook via CDP WebSocket.
   ```
 
 #### `POST /stream/orderbook/stop`
-Menghentikan layanan streaming Orderbook secara aman.
+Menghentikan layanan streaming Orderbook secara aman. Mendukung opsi `finalizeStaging` untuk langsung mengagregasi `stg_orderbook_entries` ke `orderbook_session_summaries` dan menjalankan `TRUNCATE` staging.
+- **Request Body (Opsional):**
+  ```json
+  {
+    "finalizeStaging": true,
+    "truncateAfterCommit": true
+  }
+  ```
 - **Response (200 OK):**
   ```json
   {
@@ -322,8 +376,68 @@ Menghentikan layanan streaming Orderbook secara aman.
       "message": "Layanan streaming Orderbook telah dihentikan",
       "totalSessionsSaved": 48,
       "lastFlushTime": "2026-11-24T09:15:00.000Z",
-      "lastFlushDurationMs": 180
+      "lastFlushDurationMs": 180,
+      "stagingFinalization": {
+        "success": true,
+        "stagingRowsProcessed": 480,
+        "summaryGroupsUpserted": 8,
+        "isTruncated": true,
+        "durationMs": 42,
+        "durationSeconds": 0.04
+      }
     }
+  }
+  ```
+
+#### `POST /orderbook/staging/finalize`
+Memicu agregasi manual dari `stg_orderbook_entries` ke `orderbook_session_summaries` (`INSERT ... ON DUPLICATE KEY UPDATE` dalam transaksi) diikuti `TRUNCATE TABLE stg_orderbook_entries` di luar transaksi.
+- **Request Body (Opsional):**
+  ```json
+  {
+    "truncateAfterCommit": true
+  }
+  ```
+- **Response (200 OK):**
+  ```json
+  {
+    "status": "success",
+    "message": "Finalisasi staging Orderbook selesai",
+    "data": {
+      "success": true,
+      "stagingRowsProcessed": 480,
+      "summaryGroupsUpserted": 8,
+      "isTruncated": true,
+      "durationMs": 38,
+      "durationSeconds": 0.04
+    }
+  }
+  ```
+
+#### `GET /orderbook/summaries`
+Membaca daftar ringkasan sesi Orderbook permanen dari `orderbook_session_summaries`.
+- **Query Params:** `?stockCode=BBCA&startDate=2026-11-01&endDate=2026-11-30&limit=50&offset=0`
+- **Response (200 OK):**
+  ```json
+  {
+    "status": "success",
+    "data": [
+      {
+        "id": 1,
+        "stock_code": "BBCA",
+        "trade_date": "2026-11-24",
+        "market_session": "SESSION_1",
+        "open_price": 9450,
+        "high_price": 9550,
+        "low_price": 9425,
+        "close_price": 9525,
+        "avg_spread": "25.00",
+        "avg_total_bid_lot": "12450.50",
+        "avg_total_offer_lot": "10210.00",
+        "bid_offer_ratio": "1.2194",
+        "snapshot_count": 42
+      }
+    ],
+    "count": 1
   }
   ```
 
@@ -357,15 +471,18 @@ Memeriksa status aktif streaming.
 ### 2. Capture Broker Summary (Mode 1)
 
 #### `POST /capture/broksum`
-Scraping khusus data Broker Summary harian menggunakan *Reusable Tab Worker Pool* paralel (maksimal 4 tab aktif bersamaan).
+Scraping khusus data Broker Summary harian **atau historis** (`startDate` & `endDate`, otomatis melewati Sabtu/Minggu dan libur bursa) menggunakan *Reusable Tab Worker Pool* paralel (maksimal 4 tab aktif bersamaan).
 - **Request Body (Opsional):**
   ```json
   {
     "symbols": ["BBCA", "BBRI"],
+    "startDate": "2026-11-24",
+    "endDate": "2026-11-28",
     "limit": 10,
     "headless": true
   }
   ```
+  *(Jika `startDate` & `endDate` dikosongkan, sistem menangkap data tanggal hari ini. Jika hanya `startDate` diisi, `endDate` otomatis sama dengan `startDate`.)*
 - **Response (200 OK):**
   ```json
   {
@@ -374,18 +491,25 @@ Scraping khusus data Broker Summary harian menggunakan *Reusable Tab Worker Pool
     "data": {
       "success": true,
       "captureType": "BROKSUM",
+      "dateRange": {
+        "startDate": "2026-11-24",
+        "endDate": "2026-11-28",
+        "totalTradingDays": 5
+      },
       "startedAt": "2026-11-24T09:25:00.000Z",
-      "finishedAt": "2026-11-24T09:25:08.120Z",
+      "finishedAt": "2026-11-24T09:25:18.420Z",
       "concurrencyUsed": 2,
       "setupDurationMs": 4000,
       "setupDurationSeconds": 4.0,
-      "parallelDurationMs": 4120,
-      "parallelDurationSeconds": 4.12,
-      "totalDurationMs": 8120,
-      "durationSeconds": 8.12,
-      "avgDurationPerSymbolSeconds": 4.06,
-      "totalProcessed": 2,
-      "successCount": 2,
+      "parallelDurationMs": 14420,
+      "parallelDurationSeconds": 14.42,
+      "totalDurationMs": 18420,
+      "durationSeconds": 18.42,
+      "avgDurationPerSymbolSeconds": 9.21,
+      "totalSymbolsProcessed": 2,
+      "totalProcessed": 10,
+      "successCount": 8,
+      "skippedCount": 2,
       "failedCount": 0,
       "successList": [
         {
@@ -394,13 +518,25 @@ Scraping khusus data Broker Summary harian menggunakan *Reusable Tab Worker Pool
           "tradeDate": "2026-11-24",
           "broksumCount": 48,
           "sessionId": 29,
-          "durationMs": 3420,
-          "durationSeconds": 3.42
+          "durationMs": 1840,
+          "durationSeconds": 1.84
+        }
+      ],
+      "skippedList": [
+        {
+          "symbol": "BBCA",
+          "tradeDate": "2026-11-26",
+          "reason": "NO_DATA_OR_HOLIDAY"
         }
       ],
       "failedList": []
     }
   }
+  ```
+
+- **Penggunaan CLI Historis (`runDailyBroksum.js`):**
+  ```powershell
+  node src/scripts/runDailyBroksum.js --start=2026-11-24 --end=2026-11-28 --symbols=BBCA,BBRI
   ```
 
 #### `POST /capture/orderbook` (Snapshot / Fallback)

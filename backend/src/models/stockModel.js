@@ -1,5 +1,6 @@
+import { performance } from 'perf_hooks';
 import pool from '../config/db.js';
-import { getMarketSession } from '../utils/marketScheduleHelper.js';
+import { getMarketSession, getWitaDateString } from '../utils/marketScheduleHelper.js';
 import { isValidSqlDate } from '../utils/formatters.js';
 
 // Re-export untuk menjaga kompatibilitas penuh ke belakang (Zero Breaking Change)
@@ -294,4 +295,326 @@ export async function getSessionDetail(sessionId) {
     orderbookEntries,
     brokerSummaries,
   };
+}
+
+/**
+ * Menyimpan snapshot orderbook streaming real-time langsung ke tabel staging
+ * `stg_orderbook_entries` (tanpa membuat baris pada `capture_sessions`).
+ * trade_date diisi tanggal lokal WITA (Asia/Makassar).
+ *
+ * @param {Object} payload
+ * @param {string} payload.stockCode
+ * @param {number|null} [payload.lastPrice]
+ * @param {number|null} [payload.priceChangePct]
+ * @param {string|null} [payload.tradeDate]
+ * @param {Date|string|null} [payload.capturedAt]
+ * @param {'SESSION_1'|'SESSION_2'|'POST_CLOSING'|'AFTER_HOURS'|null} [payload.marketSession]
+ * @param {Array<Object>} [payload.orderbookList]
+ * @param {Object} [options={}]
+ * @param {import('mysql2/promise').Pool} [options.dbPool=pool]
+ * @returns {Promise<Object>}
+ */
+export async function saveOrderbookToStaging(
+  {
+    stockCode,
+    lastPrice = null,
+    priceChangePct = null,
+    tradeDate = null,
+    capturedAt = null,
+    marketSession = null,
+    orderbookList = [],
+  },
+  { dbPool = pool } = {}
+) {
+  const code = String(stockCode || '').toUpperCase().trim();
+  const now = capturedAt ? new Date(capturedAt) : new Date();
+  const formattedCapturedAt = now.toISOString().slice(0, 19).replace('T', ' ');
+  const effectiveTradeDate = isValidSqlDate(tradeDate) ? tradeDate.trim() : getWitaDateString(now);
+
+  const validMarketSessions = ['SESSION_1', 'SESSION_2', 'POST_CLOSING', 'AFTER_HOURS'];
+  const effectiveMarketSession = validMarketSessions.includes(marketSession)
+    ? marketSession
+    : getMarketSession(now);
+
+  const normalizedLastPrice =
+    lastPrice !== null && lastPrice !== undefined && !isNaN(lastPrice) ? Math.round(Number(lastPrice)) : null;
+  const normalizedPriceChangePct =
+    priceChangePct !== null && priceChangePct !== undefined && !isNaN(priceChangePct)
+      ? Number(priceChangePct)
+      : null;
+
+  const hasOb = Array.isArray(orderbookList) && orderbookList.length > 0;
+  if (!hasOb) {
+    return {
+      success: true,
+      stockCode: code,
+      tradeDate: effectiveTradeDate,
+      marketSession: effectiveMarketSession,
+      lastPrice: normalizedLastPrice,
+      priceChangePct: normalizedPriceChangePct,
+      insertedRows: 0,
+      capturedAt: formattedCapturedAt,
+    };
+  }
+
+  const sql = `
+    INSERT INTO stg_orderbook_entries (
+      stock_code,
+      trade_date,
+      market_session,
+      last_price,
+      price_change_pct,
+      level_order,
+      bid_freq,
+      bid_lot,
+      bid_price,
+      offer_price,
+      offer_lot,
+      offer_freq,
+      captured_at
+    ) VALUES ?
+  `;
+
+  const values = orderbookList.map((entry, index) => [
+    code,
+    effectiveTradeDate,
+    effectiveMarketSession,
+    normalizedLastPrice,
+    normalizedPriceChangePct,
+    entry.level_order || index + 1,
+    Number(entry.bidFreq ?? entry.bid_freq ?? 0) || 0,
+    Number(entry.bidLot ?? entry.bid_lot ?? 0) || 0,
+    entry.bidPrice !== null && entry.bidPrice !== undefined && !isNaN(entry.bidPrice) && Number(entry.bidPrice) > 0
+      ? Math.round(Number(entry.bidPrice))
+      : null,
+    entry.offerPrice !== null && entry.offerPrice !== undefined && !isNaN(entry.offerPrice) && Number(entry.offerPrice) > 0
+      ? Math.round(Number(entry.offerPrice))
+      : null,
+    Number(entry.offerLot ?? entry.offer_lot ?? 0) || 0,
+    Number(entry.offerFreq ?? entry.offer_freq ?? 0) || 0,
+    formattedCapturedAt,
+  ]);
+
+  await dbPool.query(sql, [values]);
+
+  return {
+    success: true,
+    stockCode: code,
+    tradeDate: effectiveTradeDate,
+    marketSession: effectiveMarketSession,
+    lastPrice: normalizedLastPrice,
+    priceChangePct: normalizedPriceChangePct,
+    insertedRows: values.length,
+    capturedAt: formattedCapturedAt,
+  };
+}
+
+/**
+ * Mengagregasi data staging `stg_orderbook_entries` ke tabel permanen `orderbook_session_summaries`
+ * secara transaksional (idempotent upsert), lalu menjalankan `TRUNCATE TABLE stg_orderbook_entries`
+ * DI LUAR transaksi setelah COMMIT berhasil agar tidak memicu implicit commit.
+ *
+ * @param {Object} [options={}]
+ * @param {boolean} [options.truncateAfterCommit=true]
+ * @param {import('mysql2/promise').Pool} [options.dbPool=pool]
+ * @returns {Promise<Object>}
+ */
+export async function finalizeOrderbookStaging({ truncateAfterCommit = true, dbPool = pool } = {}) {
+  const startTime = performance.now();
+  const connection = await dbPool.getConnection();
+  let totalRows = 0;
+  let groupCount = 0;
+  let isTruncated = false;
+
+  try {
+    try {
+      // Langkah 1: Jalankan agregasi & upsert di dalam transaksi
+      await connection.beginTransaction();
+
+      const [countRows] = await connection.query(
+        'SELECT COUNT(*) AS totalRows, COUNT(DISTINCT stock_code, trade_date, market_session) AS groupCount FROM stg_orderbook_entries'
+      );
+      totalRows = Number(countRows?.[0]?.totalRows || 0);
+      groupCount = Number(countRows?.[0]?.groupCount || 0);
+
+      if (totalRows > 0) {
+        const aggregateUpsertSql = `
+          INSERT INTO orderbook_session_summaries (
+            stock_code,
+            trade_date,
+            market_session,
+            open_price,
+            high_price,
+            low_price,
+            close_price,
+            avg_spread,
+            avg_total_bid_lot,
+            avg_total_offer_lot,
+            bid_offer_ratio,
+            snapshot_count
+          )
+          SELECT
+            stock_code,
+            trade_date,
+            market_session,
+            MAX(CASE WHEN rn_asc = 1 THEN snap_last_price END) AS open_price,
+            MAX(snap_last_price) AS high_price,
+            MIN(snap_last_price) AS low_price,
+            MAX(CASE WHEN rn_desc = 1 THEN snap_last_price END) AS close_price,
+            COALESCE(ROUND(AVG(snap_spread), 2), 0.00) AS avg_spread,
+            COALESCE(ROUND(AVG(snap_total_bid_lot), 2), 0.00) AS avg_total_bid_lot,
+            COALESCE(ROUND(AVG(snap_total_offer_lot), 2), 0.00) AS avg_total_offer_lot,
+            COALESCE(
+              ROUND(
+                LEAST(9999.9999, SUM(snap_total_bid_lot) / NULLIF(SUM(snap_total_offer_lot), 0)),
+                4
+              ),
+              0.0000
+            ) AS bid_offer_ratio,
+            COUNT(*) AS snapshot_count
+          FROM (
+            SELECT
+              stock_code,
+              trade_date,
+              market_session,
+              captured_at,
+              MAX(last_price) AS snap_last_price,
+              AVG(
+                CASE
+                  WHEN level_order = 1 AND bid_price IS NOT NULL AND offer_price IS NOT NULL
+                  THEN (CAST(offer_price AS SIGNED) - CAST(bid_price AS SIGNED))
+                END
+              ) AS snap_spread,
+              SUM(bid_lot) AS snap_total_bid_lot,
+              SUM(offer_lot) AS snap_total_offer_lot,
+              ROW_NUMBER() OVER (
+                PARTITION BY stock_code, trade_date, market_session
+                ORDER BY captured_at ASC
+              ) AS rn_asc,
+              ROW_NUMBER() OVER (
+                PARTITION BY stock_code, trade_date, market_session
+                ORDER BY captured_at DESC
+              ) AS rn_desc
+            FROM stg_orderbook_entries
+            GROUP BY stock_code, trade_date, market_session, captured_at
+          ) AS per_snapshot
+          GROUP BY stock_code, trade_date, market_session
+          ON DUPLICATE KEY UPDATE
+            open_price = VALUES(open_price),
+            high_price = VALUES(high_price),
+            low_price = VALUES(low_price),
+            close_price = VALUES(close_price),
+            avg_spread = VALUES(avg_spread),
+            avg_total_bid_lot = VALUES(avg_total_bid_lot),
+            avg_total_offer_lot = VALUES(avg_total_offer_lot),
+            bid_offer_ratio = VALUES(bid_offer_ratio),
+            snapshot_count = VALUES(snapshot_count)
+        `;
+
+        await connection.query(aggregateUpsertSql);
+      }
+
+      // Langkah 2: Commit transaksi sebelum melakukan TRUNCATE DDL
+      await connection.commit();
+    } catch (error) {
+      try {
+        await connection.rollback();
+      } catch {
+        // Abaikan error rollback sekunder
+      }
+      console.error('❌ Gagal melakukan finalisasi ETL staging Orderbook:', error.message);
+      throw error;
+    }
+
+    // Langkah 3 (DI LUAR Transaksi): Jalankan TRUNCATE hanya jika commit berhasil dan diminta
+    if (totalRows > 0 && truncateAfterCommit === true) {
+      await connection.query('TRUNCATE TABLE stg_orderbook_entries');
+      isTruncated = true;
+    }
+  } finally {
+    connection.release();
+  }
+
+  const elapsedMs = performance.now() - startTime;
+  const durationMs = Math.round(elapsedMs);
+  const durationSeconds = Number((elapsedMs / 1000).toFixed(2));
+
+  return {
+    success: true,
+    stagingRowsProcessed: totalRows,
+    summaryGroupsUpserted: groupCount,
+    isTruncated,
+    durationMs,
+    durationSeconds,
+  };
+}
+
+/**
+ * Mengambil data ringkasan sesi Orderbook dari tabel permanen `orderbook_session_summaries`.
+ *
+ * @param {Object} [options={}]
+ * @param {string|null} [options.stockCode=null]
+ * @param {string|null} [options.startDate=null]
+ * @param {string|null} [options.endDate=null]
+ * @param {number} [options.limit=50]
+ * @param {number} [options.offset=0]
+ * @param {Object} [deps={}]
+ * @param {import('mysql2/promise').Pool} [deps.dbPool=pool]
+ * @returns {Promise<Array<Object>>}
+ */
+export async function getOrderbookSummaries(
+  { stockCode = null, startDate = null, endDate = null, limit = 50, offset = 0 } = {},
+  { dbPool = pool } = {}
+) {
+  const conditions = [];
+  const params = [];
+
+  if (stockCode) {
+    conditions.push('stock_code = ?');
+    params.push(String(stockCode).trim().toUpperCase());
+  }
+
+  if (startDate && isValidSqlDate(startDate)) {
+    conditions.push('trade_date >= ?');
+    params.push(startDate.trim());
+  }
+
+  if (endDate && isValidSqlDate(endDate)) {
+    conditions.push('trade_date <= ?');
+    params.push(endDate.trim());
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const safeLimit = Math.min(500, Math.max(1, Number(limit) || 50));
+  const safeOffset = Math.max(0, Number(offset) || 0);
+  params.push(safeLimit, safeOffset);
+
+  const sql = `
+    SELECT
+      id,
+      stock_code,
+      trade_date,
+      market_session,
+      open_price,
+      high_price,
+      low_price,
+      close_price,
+      avg_spread,
+      avg_total_bid_lot,
+      avg_total_offer_lot,
+      bid_offer_ratio,
+      snapshot_count,
+      created_at,
+      updated_at
+    FROM orderbook_session_summaries
+    ${whereClause}
+    ORDER BY
+      trade_date DESC,
+      stock_code ASC,
+      FIELD(market_session, 'AFTER_HOURS', 'POST_CLOSING', 'SESSION_2', 'SESSION_1') ASC
+    LIMIT ? OFFSET ?
+  `;
+
+  const [rows] = await dbPool.query(sql, params);
+  return rows;
 }

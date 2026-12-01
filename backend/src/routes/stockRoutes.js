@@ -5,6 +5,8 @@ import {
   handleStartOrderbookStream,
   handleStopOrderbookStream,
   handleGetStreamStatus,
+  handleFinalizeOrderbookStaging,
+  handleGetOrderbookSummaries,
   handleCaptureWatchlist,
   handleCaptureSymbol,
   handleGetSessions,
@@ -28,6 +30,12 @@ router.get('/stream/orderbook/status', handleGetStreamStatus);
 
 // Eksekusi snapshot Orderbook terakhir (Fallback di luar jam bursa / On-Demand)
 router.post('/stream/orderbook/snapshot', handleCaptureOrderbook);
+
+// Finalisasi ETL staging Orderbook -> orderbook_session_summaries (+ TRUNCATE aman)
+router.post('/orderbook/staging/finalize', handleFinalizeOrderbookStaging);
+
+// Mengambil ringkasan sesi Orderbook permanen per emiten, tanggal, dan sesi
+router.get('/orderbook/summaries', handleGetOrderbookSummaries);
 
 // ============================================================================
 // 2. ENDPOINTS CAPTURE KHUSUS ORDERBOOK & BROKER SUMMARY (BATCH / SNAPSHOT)

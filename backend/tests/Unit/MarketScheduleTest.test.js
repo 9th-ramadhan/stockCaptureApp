@@ -1,6 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { getMarketSession } from '../../src/utils/marketScheduleHelper.js';
+import {
+  getMarketSession,
+  getWitaDateString,
+  generateTradingDates,
+  validateAndResolveDateRange,
+} from '../../src/utils/marketScheduleHelper.js';
 
 describe('MarketScheduleTest (Unit)', () => {
   it('harus mengembalikan AFTER_HOURS pada akhir pekan (Sabtu & Minggu)', () => {
@@ -50,5 +55,58 @@ describe('MarketScheduleTest (Unit)', () => {
     // 15:30 WITA = 07:30 UTC -> SESSION_2
     const fridayS2 = new Date('2026-11-27T07:30:00Z');
     assert.strictEqual(getMarketSession(fridayS2), 'SESSION_2');
+  });
+
+  describe('getWitaDateString(), generateTradingDates(), & validateAndResolveDateRange()', () => {
+    it('getWitaDateString harus mengembalikan tanggal lokal WITA format YYYY-MM-DD', () => {
+      // 2026-11-30 18:30 UTC = 2026-12-01 02:30 WITA
+      const utcNight = new Date('2026-11-30T18:30:00Z');
+      assert.strictEqual(getWitaDateString(utcNight), '2026-12-01');
+    });
+
+    it('generateTradingDates harus melewati hari Sabtu dan Minggu', () => {
+      // 2026-11-26 (Kam), 27 (Jum), 28 (Sab), 29 (Min), 30 (Sen)
+      const dates = generateTradingDates('2026-11-26', '2026-11-30');
+      assert.deepStrictEqual(dates, ['2026-11-26', '2026-11-27', '2026-11-30']);
+
+      // Akhir pekan saja -> kosong
+      assert.deepStrictEqual(generateTradingDates('2026-11-28', '2026-11-29'), []);
+    });
+
+    it('validateAndResolveDateRange harus menangani default kosong, single-date, dan menolak input invalid/masa depan (400)', () => {
+      const emptyRes = validateAndResolveDateRange({ today: '2026-12-02' });
+      assert.strictEqual(emptyRes.isHistorical, false);
+      assert.deepStrictEqual(emptyRes.tradingDates, []);
+
+      const singleRes = validateAndResolveDateRange({ startDate: '2026-11-27', today: '2026-12-02' });
+      assert.strictEqual(singleRes.isHistorical, true);
+      assert.strictEqual(singleRes.startDate, '2026-11-27');
+      assert.strictEqual(singleRes.endDate, '2026-11-27');
+      assert.deepStrictEqual(singleRes.tradingDates, ['2026-11-27']);
+
+      // endDate tanpa startDate -> 400
+      assert.throws(
+        () => validateAndResolveDateRange({ endDate: '2026-11-27', today: '2026-12-02' }),
+        (err) => err.statusCode === 400
+      );
+
+      // startDate > endDate -> 400
+      assert.throws(
+        () => validateAndResolveDateRange({ startDate: '2026-11-30', endDate: '2026-11-25', today: '2026-12-02' }),
+        (err) => err.statusCode === 400
+      );
+
+      // tanggal masa depan -> 400
+      assert.throws(
+        () => validateAndResolveDateRange({ startDate: '2026-12-03', today: '2026-12-02' }),
+        (err) => err.statusCode === 400
+      );
+
+      // format invalid -> 400
+      assert.throws(
+        () => validateAndResolveDateRange({ startDate: '2026-02-31', today: '2026-12-02' }),
+        (err) => err.statusCode === 400
+      );
+    });
   });
 });
