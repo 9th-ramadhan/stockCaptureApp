@@ -17,8 +17,6 @@
  * tetap memiliki backward compatibility 100% tanpa risiko breaking changes.
  */
 
-import puppeteer from 'puppeteer';
-
 // 1. Re-export Utilitas Format & Jadwal Bursa
 export {
   randomDelay,
@@ -32,8 +30,13 @@ export {
 
 // 2. Re-export Browser & Autentikasi / Cookies
 export {
+  DEFAULT_SCRAPER_USER_AGENT,
   findChromeExecutable,
   buildBrowserArgs,
+  getBrowserConnectUrl,
+  openBrowserSession,
+  setupScraperPage,
+  closeBrowserSession,
 } from './browserService.js';
 
 export {
@@ -82,7 +85,7 @@ export {
 // Internal imports untuk alur kerja legacy
 import { parseAbbreviatedNumber, randomDelay } from '../utils/formatters.js';
 import { applyCookies } from './authCookieService.js';
-import { buildBrowserArgs } from './browserService.js';
+import { openBrowserSession, setupScraperPage, closeBrowserSession } from './browserService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
 import { extractBrokerSummaryOnly } from './brokerSummaryScraperService.js';
 
@@ -133,23 +136,24 @@ export async function captureWatchlistWorkflow({
   onStockCaptured = null,
 } = {}) {
   let browser;
+  let page;
+  let isConnected = false;
   const startTime = Date.now();
   const successList = [];
   const failedList = [];
 
   try {
-    browser = await puppeteer.launch({
-      headless: headless ? 'new' : false,
-      args: buildBrowserArgs(['--window-size=1920,1080']),
+    ({ browser, isConnected } = await openBrowserSession({
+      headless,
+      extraArgs: ['--window-size=1920,1080'],
+    }));
+
+    page = await setupScraperPage(browser, {
+      isConnected,
+      viewport: { width: 1920, height: 1080 },
     });
 
-    const page = await browser.newPage();
-    await page.setViewport({ width: 1920, height: 1080 });
-    await page.setUserAgent(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-    );
-
-    const hasCookies = await applyCookies(page);
+    const hasCookies = isConnected ? true : await applyCookies(page);
     let targetSymbols = symbols;
     if (!targetSymbols || targetSymbols.length === 0) {
       if (!hasCookies) {
@@ -199,7 +203,9 @@ export async function captureWatchlistWorkflow({
       failedList,
     };
   } finally {
-    if (browser) await browser.close();
+    if (browser) {
+      await closeBrowserSession(browser, isConnected, isConnected && page ? [page] : []);
+    }
   }
 }
 
@@ -208,19 +214,24 @@ export async function captureWatchlistWorkflow({
  */
 export async function captureSingleStock(stockCode, headless = true) {
   let browser;
+  let page;
+  let isConnected = false;
   try {
-    browser = await puppeteer.launch({
-      headless: headless ? 'new' : false,
-      args: buildBrowserArgs(['--window-size=1920,1080']),
+    ({ browser, isConnected } = await openBrowserSession({
+      headless,
+      extraArgs: ['--window-size=1920,1080'],
+    }));
+    page = await setupScraperPage(browser, {
+      isConnected,
+      viewport: { width: 1920, height: 1080 },
     });
-    const page = await browser.newPage();
-    await page.setViewport({ width: 1920, height: 1080 });
-    await page.setUserAgent(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-    );
-    await applyCookies(page);
+    if (!isConnected) {
+      await applyCookies(page);
+    }
     return await scrapeStockDetail(page, stockCode);
   } finally {
-    if (browser) await browser.close();
+    if (browser) {
+      await closeBrowserSession(browser, isConnected, isConnected && page ? [page] : []);
+    }
   }
 }

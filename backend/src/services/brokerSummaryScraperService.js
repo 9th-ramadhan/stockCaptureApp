@@ -1,8 +1,7 @@
-import puppeteer from 'puppeteer';
 import { saveStockCapture } from '../models/stockModel.js';
 import { parseAbbreviatedNumber, parseTradeDate } from '../utils/formatters.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
-import { buildBrowserArgs } from './browserService.js';
+import { openBrowserSession, setupScraperPage, closeBrowserSession } from './browserService.js';
 import { getWatchlistSymbols } from './orderbookScraperService.js';
 
 /**
@@ -264,24 +263,25 @@ export async function extractBrokerSummaryOnly(page, symbol) {
  */
 export async function captureBrokerSummaryOnly(symbols = [], { headless = true, limit = null } = {}) {
   let browser;
+  let page;
+  let isConnected = false;
   const startTime = Date.now();
   const successList = [];
   const failedList = [];
 
   try {
     console.log(`🚀 [Mode 1] Memulai capture Broker Summary harian (headless: ${headless})...`);
-    browser = await puppeteer.launch({
-      headless: headless ? 'new' : false,
-      args: buildBrowserArgs(['--window-size=1920,1080']),
+    ({ browser, isConnected } = await openBrowserSession({
+      headless,
+      extraArgs: ['--window-size=1920,1080'],
+    }));
+
+    page = await setupScraperPage(browser, {
+      isConnected,
+      viewport: { width: 1920, height: 1080 },
     });
 
-    const page = await browser.newPage();
-    await page.setViewport({ width: 1920, height: 1080 });
-    await page.setUserAgent(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-    );
-
-    const hasCookies = await applyCookies(page);
+    const hasCookies = isConnected ? true : await applyCookies(page);
 
     let targetSymbols = Array.isArray(symbols) && symbols.length > 0 ? symbols : null;
     if (!targetSymbols) {
@@ -353,8 +353,12 @@ export async function captureBrokerSummaryOnly(symbols = [], { headless = true, 
     };
   } finally {
     if (browser) {
-      await browser.close();
-      console.log('🔒 Browser instance Chromium [Mode 1] berhasil ditutup.');
+      await closeBrowserSession(browser, isConnected, isConnected && page ? [page] : []);
+      console.log(
+        isConnected
+          ? '🔌 Koneksi Chrome remote debugging [Mode 1] berhasil diputus.'
+          : '🔒 Browser instance Chromium [Mode 1] berhasil ditutup.'
+      );
     }
   }
 }

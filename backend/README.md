@@ -16,7 +16,7 @@ Backend service berbasis **Node.js**, **Express.js (ES Modules)**, **Puppeteer**
 - [Instalasi & Migrasi Database](#-instalasi--migrasi-database)
 - [Konfigurasi Environment (.env)](#-konfigurasi-environment-env)
 - [Skema Database & Relasi](#-skema-database--relasi)
-- [Manajemen Sesi & Cookies Stockbit](#-manajemen-sesi--cookies-stockbit)
+- [Manajemen Sesi & Autentikasi Stockbit](#-manajemen-sesi--autentikasi-stockbit)
 - [Dokumentasi REST API](#-dokumentasi-rest-api)
 - [Jadwal Otomasi & Windows Task Scheduler](#-jadwal-otomasi--windows-task-scheduler)
 - [Strategi CDP WebSocket & Throttling 30 Detik](#-strategi-cdp-websocket--throttling-30-detik)
@@ -167,7 +167,8 @@ npm run dev
 | `DB_USER` | String | `root` | Username MySQL |
 | `DB_PASSWORD` | String | `""` | Password database |
 | `DB_NAME` | String | `stock_capture_db` | Nama database |
-| `COOKIES_PATH`| String | `./cookies.json` | Path file cookies Stockbit |
+| `COOKIES_PATH`| String | `./cookies.json` | Path file cookies Stockbit (jika tidak memakai `CHROME_BROWSER_URL`) |
+| `CHROME_BROWSER_URL` | String | `""` | URL Chrome Remote Debugging (mis. `http://127.0.0.1:9222`) untuk memakai sesi Chrome asli tanpa `cookies.json` |
 | `STREAM_INTERVAL_MS` | Number | `30000` | Interval sampling Orderbook (30 detik) |
 | `MAX_STREAM_SYMBOLS` | Number | `5` | Batas jumlah emiten stream simultan |
 | `DEBUG_WS` | Boolean | `false` | Cetak sampel frame mentah WebSocket ke konsol |
@@ -240,38 +241,37 @@ CREATE TABLE broker_summaries (
 
 ---
 
-## 🍪 Manajemen Sesi & Cookies Stockbit
+## 🍪 Manajemen Sesi & Autentikasi Stockbit
 
-Stockbit mewajibkan sesi login untuk data Watchlist dan Broker Summary. Sistem dilengkapi dengan **Fallback Otomatis saat Cookies Kedaluwarsa**:
+Stockbit mewajibkan sesi login aktif untuk mengakses data Watchlist, Orderbook real-time, dan Broker Summary.
 
-### 1. Fallback Otomatis Saat Sesi Kedaluwarsa (Auto-Relogin)
-Jika proses scraping mendeteksi bahwa sesi cookies sudah kedaluwarsa (terdeteksi redirect ke `stockbit.com/login`):
-- Sistem **secara otomatis membuka jendela browser Chromium** (`headless: false`) langsung ke halaman login Stockbit.
-- Pengguna cukup melakukan login manual di jendela tersebut.
-- Sistem **otomatis mendeteksi token sesi**, menyalin seluruh cookies terbaru, dan **langsung memperbarui `cookies.json`**.
-- Browser login manual ditutup, cookies baru langsung dipasang ke halaman scraper yang aktif, dan proses scraping dilanjutkan tanpa error.
+> [!NOTE]
+> **Fallback auto-relogin saat scraping dinonaktifkan:** Jika sesi kedaluwarsa atau belum login, sistem tidak lagi memunculkan jendela login otomatis di tengah proses scraping dan langsung mengembalikan error autentikasi (`401`).
 
-### 2. Login Manual Kapan Saja via API / NPM Script:
-- **Via REST API:** Kirim `POST /api/auth/save-session` atau buka browser ke `http://localhost:5000/api/auth/save-session`.
-- **Via CLI / Terminal:**
-  ```powershell
-  npm run login
-  ```
-  Jendela browser akan terbuka, login ke akun Anda, dan `cookies.json` akan ter-update otomatis.
+### 1. Metode Direkomendasikan: Connect ke Chrome Asli (`CHROME_BROWSER_URL`)
+Metode ini **tidak membutuhkan `cookies.json`** dan **tidak bergantung pada `npm run login`**, karena backend terhubung langsung ke jendela Google Chrome asli yang sudah Anda login-kan secara manual:
 
-### 3. Alternatif: Export Cookies Manual via Chrome DevTools:
-1. Buka browser Chrome biasa dan login ke [https://stockbit.com](https://stockbit.com).
-2. Tekan `F12` lalu buka tab **Console**.
-3. Jalankan kode berikut:
-   ```javascript
-   const cookies = document.cookie.split('; ').map(c => {
-     const [name, ...rest] = c.split('=');
-     return { name: name.trim(), value: rest.join('='), domain: '.stockbit.com', path: '/' };
-   });
-   copy(JSON.stringify(cookies, null, 2));
-   console.log('✅ Cookies tersalin ke clipboard!', cookies.length, 'cookies');
+1. Jalankan Google Chrome dengan flag `--remote-debugging-port=9222` dan folder profil khusus (`--user-data-dir`):
+   ```powershell
+   & "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="C:\ChromeStockbitProfile"
    ```
-4. Tempel (*paste*) isi clipboard ke file `backend/cookies.json`.
+   *(Anda juga bisa membuat shortcut Chrome di Desktop dengan target argumen di atas.)*
+2. Di jendela Chrome yang terbuka, login ke [https://stockbit.com](https://stockbit.com) secara manual **satu kali saja**. Seluruh cookie `HttpOnly`, subdomain (`api.stockbit.com`, `wss-*.stockbit.com`), dan sesi login tersimpan permanen di folder `C:\ChromeStockbitProfile`.
+3. Aktifkan konfigurasi berikut di file `backend/.env`:
+   ```env
+   CHROME_BROWSER_URL=http://127.0.0.1:9222
+   ```
+4. Biarkan jendela Chrome tersebut tetap terbuka. Saat runner (`npm run stream:orderbook`, `npm run capture:broksum`, `npm run capture:orderbook`) atau endpoint API dijalankan, backend akan membuka tab sementara di Chrome tersebut, mengambil data, menutup tab sementara, lalu memutus koneksi (`disconnect`) tanpa menutup browser Anda.
+
+### 2. Metode Alternatif: Export `cookies.json` (Mode Headless Terpisah)
+Jika `CHROME_BROWSER_URL` dikosongkan, Puppeteer berjalan menggunakan instance Chromium terpisah dan membaca `backend/cookies.json`:
+
+- **Penting:** Jangan gunakan `document.cookie` di DevTools Console karena Stockbit menyimpan token autentikasi pada cookie `HttpOnly` dan subdomain `api.stockbit.com` (seperti `sb_social_access_token` dan `sb_social_refresh_token`) yang tidak terbaca oleh `document.cookie`.
+- Gunakan ekstensi browser yang mengekspor **JSON Array polos tanpa enkripsi** (misalnya **Cookie-Editor** oleh *Moustachauve* -> **Export -> JSON**, bukan format terenkripsi `version: 2`).
+- Pastikan seluruh domain Stockbit berikut ikut terekspor ke dalam satu array `[ ... ]` di `backend/cookies.json`:
+  - `stockbit.com` (termasuk `credentialStorage`, `gen-websocket`)
+  - `api.stockbit.com` (`sb_social_access_token`, `sb_social_refresh_token`)
+  - `terminal.stockbit.com`, `wss-jkt.trading.stockbit.com`, `wssocial.stockbit.com`
 
 ---
 
@@ -468,7 +468,8 @@ Register-ScheduledTask -TaskName "StockbitDailyBrokerSummary" -Action $actionBs 
 
 - **Status `AFTER_HOURS` di luar jam bursa:**
   Perilaku normal jika pengujian dilakukan di luar jam 10:00–17:15 WITA atau pada hari Sabtu/Minggu.
-- **Cookies Expired / Halaman Watchlist Timeout:**
-  Buka Chrome, login ke Stockbit, dan perbarui isi `backend/cookies.json` dengan `copy(document.cookie)`.
+- **Sesi Kedaluwarsa / Redirect ke `/login`:**
+  - Jika memakai mode `CHROME_BROWSER_URL`, pastikan Chrome masih berjalan dengan `--remote-debugging-port=9222` dan akun Stockbit dalam keadaan login di jendela tersebut.
+  - Jika memakai mode `cookies.json`, perbarui file dengan export JSON array polos (termasuk cookie `HttpOnly` dan subdomain `api.stockbit.com`), bukan `document.cookie` atau export terenkripsi.
 - **Port Conflict (EADDRINUSE: 5000):**
   Ubah `PORT=5001` di file `.env` jika port 5000 sedang digunakan oleh aplikasi lain.

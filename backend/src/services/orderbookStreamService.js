@@ -1,8 +1,12 @@
-import puppeteer from 'puppeteer';
 import { saveStockCapture } from '../models/stockModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import { parseAbbreviatedNumber } from '../utils/formatters.js';
-import { findChromeExecutable, buildBrowserArgs } from './browserService.js';
+import {
+  findChromeExecutable,
+  openBrowserSession,
+  setupScraperPage,
+  closeBrowserSession,
+} from './browserService.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
 
@@ -12,6 +16,7 @@ import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScrape
 export const streamingState = {
   isRunning: false,
   browser: null,
+  isConnectedBrowser: false,
   pages: new Map(), // symbol -> page
   cdpClients: new Map(), // symbol -> client
   latestOrderbookMap: new Map(), // symbol -> { symbol, lastPrice, priceChangePct, orderbookList, isDirty, lastUpdated }
@@ -249,18 +254,16 @@ export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 
   console.log(`   Sampling Interval: ${configuredIntervalMs / 1000} detik | Max Emiten: ${maxSymbols}`);
   console.log(`=============================================================`);
 
-  // Luncurkan browser Chromium
+  // Luncurkan browser Chromium atau hubungkan ke Chrome aktif (CHROME_BROWSER_URL)
   const realChromePath = findChromeExecutable();
-  const browser = await puppeteer.launch({
-    headless: headless ? 'new' : false,
-    executablePath: realChromePath || undefined,
-    args: buildBrowserArgs([
-      '--disable-accelerated-2d-canvas',
-      '--window-size=1600,900',
-    ]),
+  const { browser, isConnected } = await openBrowserSession({
+    headless,
+    executablePath: realChromePath,
+    extraArgs: ['--disable-accelerated-2d-canvas', '--window-size=1600,900'],
   });
 
   streamingState.browser = browser;
+  streamingState.isConnectedBrowser = isConnected;
   streamingState.isRunning = true;
   streamingState.intervalMs = configuredIntervalMs;
   streamingState.startTime = new Date().toISOString();
@@ -273,13 +276,17 @@ export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 
     // 1. Tentukan daftar target emiten
     let targetSymbols = Array.isArray(symbols) && symbols.length > 0 ? symbols : null;
     if (!targetSymbols) {
-      const initPage = await browser.newPage();
-      await initPage.setUserAgent(
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-      );
-      await applyCookies(initPage);
-      targetSymbols = await getWatchlistSymbols(initPage);
-      await initPage.close();
+      const initPage = await setupScraperPage(browser, { isConnected, viewport: null });
+      try {
+        if (!isConnected) {
+          await applyCookies(initPage);
+        }
+        targetSymbols = await getWatchlistSymbols(initPage);
+      } finally {
+        if (initPage && !initPage.isClosed()) {
+          await initPage.close();
+        }
+      }
     }
 
     targetSymbols = targetSymbols.map((s) => s.toUpperCase().trim()).slice(0, maxSymbols);
@@ -289,11 +296,10 @@ export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 
 
     // 2. Buka setiap emiten dalam tab terpisah dengan CDP Network WebSocket Listener
     for (const symbol of targetSymbols) {
-      const page = await browser.newPage();
-      await page.setViewport({ width: 1440, height: 900 });
-      await page.setUserAgent(
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-      );
+      const page = await setupScraperPage(browser, {
+        isConnected,
+        viewport: { width: 1440, height: 900 },
+      });
 
       // Blokir aset berat untuk menghemat bandwidth & memori RAM
       await page.setRequestInterception(true);
@@ -306,7 +312,9 @@ export async function startRealtimeOrderbookStream(symbols = [], { intervalMs = 
         }
       });
 
-      await applyCookies(page);
+      if (!isConnected) {
+        await applyCookies(page);
+      }
 
       // Aktifkan Chrome DevTools Protocol Session
       const client = await page.createCDPSession();
@@ -420,12 +428,11 @@ export async function stopRealtimeOrderbookStream(reason = 'MANUAL') {
   }
   streamingState.pages.clear();
 
-  // Tutup browser
+  // Tutup browser atau putus koneksi jika mode remote debugging
   if (streamingState.browser) {
-    try {
-      await streamingState.browser.close();
-    } catch {}
+    await closeBrowserSession(streamingState.browser, streamingState.isConnectedBrowser);
     streamingState.browser = null;
+    streamingState.isConnectedBrowser = false;
   }
 
   streamingState.isRunning = false;
