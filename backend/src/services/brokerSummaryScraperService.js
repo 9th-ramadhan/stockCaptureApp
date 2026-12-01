@@ -76,10 +76,27 @@ export async function extractBrokerSummaryOnly(page, symbol) {
     });
 
     if (broksumContainer) {
-      // Tanggal Transaksi
+      // Tanggal Transaksi (cek teks container maupun input date picker; gunakan nama bulan valid & spasi sebaris)
       const bText = broksumContainer.innerText || '';
-      const dateMatch = bText.match(/(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4})/);
-      if (dateMatch) rawTradeDate = dateMatch[1];
+      const inputValues = Array.from(broksumContainer.querySelectorAll('input'))
+        .map((el) => el.value || '')
+        .filter(Boolean)
+        .join(' ');
+      const dateSourceText = `${bText}\n${inputValues}`;
+
+      const textDateMatch = dateSourceText.match(
+        /\b(0?[1-9]|[12]\d|3[01])[ \t]+(Jan(?:uari|uary)?|Feb(?:ruari|ruary)?|Mar(?:et|ch)?|Apr(?:il)?|Mei|May|Jun(?:i|e)?|Jul(?:i|y)?|Agu(?:stus)?|Ags|Aug(?:ust)?|Sep(?:t|tember)?|Okt(?:ober)?|Oct(?:ober)?|Nov(?:ember)?|Des(?:ember)?|Dec(?:ember)?)[ \t]+((?:19|20)\d{2}|\d{2})\b/i
+      );
+      if (textDateMatch) {
+        rawTradeDate = textDateMatch[0];
+      } else {
+        const numericDateMatch = dateSourceText.match(
+          /\b(\d{4}-\d{2}-\d{2}|(?:0?[1-9]|[12]\d|3[01])\/(?:0?[1-9]|1[0-2])\/(?:(?:19|20)\d{2}|\d{2}))\b/
+        );
+        if (numericDateMatch) {
+          rawTradeDate = numericDateMatch[1];
+        }
+      }
 
       // Kategori Broker helper
       const detectCategory = (el) => {

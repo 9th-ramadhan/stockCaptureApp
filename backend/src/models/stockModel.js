@@ -1,5 +1,6 @@
 import pool from '../config/db.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
+import { isValidSqlDate } from '../utils/formatters.js';
 
 // Re-export untuk menjaga kompatibilitas penuh ke belakang (Zero Breaking Change)
 export { getMarketSession };
@@ -45,8 +46,9 @@ export async function saveStockCapture({
   const now = capturedAt ? new Date(capturedAt) : new Date();
   const formattedCapturedAt = now.toISOString().slice(0, 19).replace('T', ' ');
 
-  // Tentukan trade date default jika tidak ada (YYYY-MM-DD)
-  const effectiveTradeDate = tradeDate || formattedCapturedAt.slice(0, 10);
+  // Tentukan trade date default jika tidak ada atau tidak valid (YYYY-MM-DD)
+  const fallbackTradeDate = formattedCapturedAt.slice(0, 10);
+  const effectiveTradeDate = isValidSqlDate(tradeDate) ? tradeDate.trim() : fallbackTradeDate;
 
   // Tentukan capture_type jika tidak dispesifikasikan secara eksplisit
   const hasOb = Array.isArray(orderbookList) && orderbookList.length > 0;
@@ -167,7 +169,8 @@ export async function saveStockCapture({
       const bsValues = broksumList.map((item) => {
         const rawCategory = (item.brokerCategory || item.category || 'UNKNOWN').toUpperCase();
         const category = validCategories.includes(rawCategory) ? rawCategory : 'UNKNOWN';
-        const itemTradeDate = item.tradeDate || item.trade_date || effectiveTradeDate;
+        const rawItemDate = item.tradeDate || item.trade_date;
+        const itemTradeDate = isValidSqlDate(rawItemDate) ? rawItemDate.trim() : effectiveTradeDate;
 
         return [
           sessionId,
@@ -175,10 +178,10 @@ export async function saveStockCapture({
           itemTradeDate,
           (item.brokerCode || item.broker_code || '??').substring(0, 5).toUpperCase(),
           category,
-          Number(item.buyLot ?? item.buy_lot ?? 0) || 0,
+          Math.max(0, Math.round(Number(item.buyLot ?? item.buy_lot ?? 0) || 0)),
           Number(item.buyValue ?? item.buy_value ?? 0) || 0,
           Number(item.avgBuyPrice ?? item.avg_buy_price ?? 0) || 0,
-          Number(item.sellLot ?? item.sell_lot ?? 0) || 0,
+          Math.max(0, Math.round(Number(item.sellLot ?? item.sell_lot ?? 0) || 0)),
           Number(item.sellValue ?? item.sell_value ?? 0) || 0,
           Number(item.avgSellPrice ?? item.avg_sell_price ?? 0) || 0,
           isDailyFinal ? 1 : 0,

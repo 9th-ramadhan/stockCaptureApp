@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseAbbreviatedNumber, parseTradeDate, randomDelay } from '../../src/utils/formatters.js';
+import { parseAbbreviatedNumber, parseTradeDate, isValidSqlDate, randomDelay } from '../../src/utils/formatters.js';
 
 describe('FormattersTest (Unit)', () => {
   describe('parseAbbreviatedNumber()', () => {
@@ -54,6 +54,32 @@ describe('FormattersTest (Unit)', () => {
 
     it('harus menangani format slash DD/MM/YYYY', () => {
       assert.strictEqual(parseTradeDate('15/08/2026'), '2026-08-15');
+    });
+
+    it('harus menangani nama bulan penuh Indonesia dan Inggris', () => {
+      assert.strictEqual(parseTradeDate('1 Des 2026'), '2026-12-01');
+      assert.strictEqual(parseTradeDate('24 Agustus 2026'), '2026-08-24');
+      assert.strictEqual(parseTradeDate('24 September 2026'), '2026-09-24');
+    });
+
+    it('harus menolak teks angka bukan tanggal seperti "53 Lot 153" dan tanggal kalender tidak valid', () => {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      assert.strictEqual(parseTradeDate('53 Lot 153'), todayIso);
+      assert.strictEqual(parseTradeDate('99 Foo 123'), todayIso);
+      assert.strictEqual(parseTradeDate('31 Feb 2026'), todayIso);
+      assert.strictEqual(parseTradeDate('2026-02-31'), todayIso);
+      assert.strictEqual(parseTradeDate('153-01-53'), todayIso);
+    });
+  });
+
+  describe('isValidSqlDate()', () => {
+    it('harus memvalidasi format YYYY-MM-DD dan keabsahan kalender', () => {
+      assert.strictEqual(isValidSqlDate('2026-12-01'), true);
+      assert.strictEqual(isValidSqlDate('2024-02-29'), true);
+      assert.strictEqual(isValidSqlDate('2026-02-29'), false);
+      assert.strictEqual(isValidSqlDate('153-01-53'), false);
+      assert.strictEqual(isValidSqlDate('invalid'), false);
+      assert.strictEqual(isValidSqlDate(null), false);
     });
   });
 
