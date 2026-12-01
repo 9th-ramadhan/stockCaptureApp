@@ -494,9 +494,8 @@ export async function promptManualLoginAndRefreshCookies(targetPath = null, time
 
 /**
  * Memastikan halaman dalam status terautentikasi.
- * Jika terdeteksi redirect ke halaman login/OTP (karena cookies kedaluwarsa atau belum ada),
- * fungsi ini otomatis membuka tab Chromium (headless: false) agar pengguna login manual,
- * langsung menyalin cookies baru ke cookies.json, memasangnya ke page aktif, dan memuat ulang URL target.
+ * Fallback login / update cookies otomatis DINONAKTIFKAN agar proses tidak memicu browser interaktif
+ * atau menimpa cookies.json secara otomatis; jika dialihkan ke halaman login/OTP, langsung melempar auth error.
  *
  * @param {import('puppeteer').Page} page
  * @param {string} targetUrl
@@ -512,35 +511,15 @@ export async function ensurePageAuthenticated(page, targetUrl) {
     return true;
   }
 
-  console.warn(`\n⚠️ ============================================================`);
-  console.warn(`⚠️ Sesi login Stockbit KEDALUWARSA / BELUM LOGIN (Redirect ke: ${currentUrl})`);
-  console.warn(`🌐 MEMBUKA TAB CHROMIUM UNTUK LOGIN MANUAL PENGGUNA...`);
-  console.warn(`   Silakan lakukan login (termasuk input OTP bila diminta) di jendela browser yang muncul.`);
-  console.warn(`   Sistem otomatis mendeteksi login selesai, menyalin cookies, dan memperbarui cookies.json.`);
-  console.warn(`============================================================\n`);
+  console.warn(
+    `⚠️ Sesi login Stockbit kedaluwarsa atau tidak valid (dialihkan ke: ${currentUrl}, target: ${targetUrl}). Fallback update cookies otomatis dinonaktifkan.`
+  );
 
-  const refreshResult = await promptManualLoginAndRefreshCookies();
-
-  if (refreshResult && refreshResult.cookies && refreshResult.cookies.length > 0) {
-    console.log(`✅ Memasang ${refreshResult.cookies.length} cookies baru ke halaman aktif...`);
-    await page.setCookie(...refreshResult.cookies);
-
-    console.log(`🔄 Mengulang navigasi ke: ${targetUrl}`);
-    await page.goto(targetUrl, {
-      waitUntil: 'domcontentloaded',
-      timeout: 35000,
-    });
-
-    const newUrl = page.url();
-    if (isAuthFlowUrl(newUrl)) {
-      throw new Error(`Gagal autentikasi: Halaman masih dialihkan ke ${newUrl} setelah proses login manual.`);
-    }
-
-    console.log(`🎉 Halaman berhasil dimuat dalam status terautentikasi!`);
-    return true;
-  } else {
-    throw new Error('Gagal memperbarui cookies sesi login.');
-  }
+  const authError = new Error(
+    `Sesi login Stockbit kedaluwarsa atau belum terautentikasi (dialihkan ke: ${currentUrl}). Fallback update cookies otomatis dinonaktifkan; silakan perbarui cookies.json secara manual.`
+  );
+  authError.isAuthError = true;
+  throw authError;
 }
 
 /**

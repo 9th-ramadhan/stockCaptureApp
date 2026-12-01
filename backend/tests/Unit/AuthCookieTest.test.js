@@ -7,6 +7,7 @@ import {
   hasValidAuthenticatedCookies,
   isPageSessionReady,
   waitForLoginCompletion,
+  ensurePageAuthenticated,
 } from '../../src/services/authCookieService.js';
 
 describe('AuthCookieTest (Unit)', () => {
@@ -272,6 +273,31 @@ describe('AuthCookieTest (Unit)', () => {
 
       assert.ok(completed, 'waitForLoginCompletion harus mengembalikan page (truthy) saat login selesai');
       assert.strictEqual(idx, 5);
+    });
+  });
+
+  describe('ensurePageAuthenticated() (Fallback Dinonaktifkan)', () => {
+    it('harus mengembalikan true jika page sudah berada di halaman Stockbit terautentikasi', async () => {
+      const mockPage = {
+        url: () => 'https://stockbit.com/watchlist',
+      };
+      assert.strictEqual(await ensurePageAuthenticated(mockPage, 'https://stockbit.com/watchlist'), true);
+    });
+
+    it('harus langsung melempar auth error tanpa menjalankan fallback browser saat dialihkan ke /login', async () => {
+      const mockPage = {
+        url: () => 'https://stockbit.com/login?redirect=/watchlist',
+      };
+
+      await assert.rejects(
+        () => ensurePageAuthenticated(mockPage, 'https://stockbit.com/watchlist'),
+        (err) => {
+          assert.strictEqual(err.isAuthError, true);
+          assert.match(err.message, /dinonaktifkan/i);
+          assert.match(err.message, /cookies\.json/);
+          return true;
+        }
+      );
     });
   });
 });
