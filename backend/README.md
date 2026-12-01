@@ -169,8 +169,9 @@ npm run dev
 | `DB_NAME` | String | `stock_capture_db` | Nama database |
 | `COOKIES_PATH`| String | `./cookies.json` | Path file cookies Stockbit (jika tidak memakai `CHROME_BROWSER_URL`) |
 | `CHROME_BROWSER_URL` | String | `""` | URL Chrome Remote Debugging (mis. `http://127.0.0.1:9222`) untuk memakai sesi Chrome asli tanpa `cookies.json` |
+| `MAX_CONCURRENT_TABS` | Number | `4` | Batas maksimal tab worker paralel (diklamp `1–4`) untuk capture statis (`BROKSUM` & `ORDERBOOK`) |
 | `STREAM_INTERVAL_MS` | Number | `30000` | Interval sampling Orderbook (30 detik) |
-| `MAX_STREAM_SYMBOLS` | Number | `5` | Batas jumlah emiten stream simultan |
+| `MAX_STREAM_SYMBOLS` | Number | `4` | Batas maksimal emiten stream simultan (selaras batas 4 tab paralel) |
 | `DEBUG_WS` | Boolean | `false` | Cetak sampel frame mentah WebSocket ke konsol |
 
 ---
@@ -299,8 +300,13 @@ Memulai streaming antrean Orderbook via CDP WebSocket.
       "status": "started",
       "message": "Streaming real-time Orderbook berhasil dimulai",
       "monitoredSymbols": ["BBCA", "BBRI", "TLKM"],
+      "skippedSymbols": [],
       "intervalSeconds": 30,
-      "startTime": "2026-11-24T02:00:00.000Z"
+      "startTime": "2026-11-24T02:00:00.000Z",
+      "maxConcurrentTabs": 4,
+      "startupDurationMs": 2840,
+      "startupDurationSeconds": 2.84,
+      "lastFlushDurationMs": 145
     }
   }
   ```
@@ -315,7 +321,8 @@ Menghentikan layanan streaming Orderbook secara aman.
       "status": "stopped",
       "message": "Layanan streaming Orderbook telah dihentikan",
       "totalSessionsSaved": 48,
-      "lastFlushTime": "2026-11-24T09:15:00.000Z"
+      "lastFlushTime": "2026-11-24T09:15:00.000Z",
+      "lastFlushDurationMs": 180
     }
   }
   ```
@@ -334,6 +341,12 @@ Memeriksa status aktif streaming.
       "lastFlushTime": "2026-11-24T02:05:30.000Z",
       "totalSessionsSaved": 12,
       "activeTabs": 2,
+      "maxConcurrentTabs": 4,
+      "startupDurationMs": 2840,
+      "startupDurationSeconds": 2.84,
+      "lastFlushDurationMs": 180,
+      "lastFlushDurationSeconds": 0.18,
+      "flushCount": 4,
       "marketSession": "SESSION_1"
     }
   }
@@ -344,7 +357,7 @@ Memeriksa status aktif streaming.
 ### 2. Capture Broker Summary (Mode 1)
 
 #### `POST /capture/broksum`
-Scraping khusus data Broker Summary harian.
+Scraping khusus data Broker Summary harian menggunakan *Reusable Tab Worker Pool* paralel (maksimal 4 tab aktif bersamaan).
 - **Request Body (Opsional):**
   ```json
   {
@@ -361,7 +374,10 @@ Scraping khusus data Broker Summary harian.
     "data": {
       "success": true,
       "captureType": "BROKSUM",
-      "durationSeconds": 14.2,
+      "concurrencyUsed": 2,
+      "totalDurationMs": 4120,
+      "durationSeconds": 4.12,
+      "avgDurationPerSymbolSeconds": 2.06,
       "totalProcessed": 2,
       "successCount": 2,
       "failedCount": 0,
@@ -371,15 +387,18 @@ Scraping khusus data Broker Summary harian.
           "lastPrice": 5500,
           "tradeDate": "2026-11-24",
           "broksumCount": 48,
-          "sessionId": 29
+          "sessionId": 29,
+          "durationMs": 3420,
+          "durationSeconds": 3.42
         }
-      ]
+      ],
+      "failedList": []
     }
   }
   ```
 
 #### `POST /capture/orderbook` (Snapshot / Fallback)
-Scraping snapshot Orderbook terakhir untuk seluruh/sebagian emiten (digunakan saat runner streaming dipaksa berjalan di luar jam bursa atau on-demand).
+Scraping snapshot Orderbook terakhir secara paralel (maksimal 4 tab aktif bersamaan) untuk seluruh/sebagian emiten (digunakan saat runner streaming dipaksa berjalan di luar jam bursa atau on-demand).
 - **Request Body (Opsional):**
   ```json
   {
@@ -397,6 +416,10 @@ Scraping snapshot Orderbook terakhir untuk seluruh/sebagian emiten (digunakan sa
       "success": true,
       "captureType": "ORDERBOOK",
       "isFallback": true,
+      "concurrencyUsed": 2,
+      "totalDurationMs": 3950,
+      "durationSeconds": 3.95,
+      "avgDurationPerSymbolSeconds": 1.98,
       "totalProcessed": 2,
       "successCount": 2,
       "failedCount": 0,
@@ -404,11 +427,15 @@ Scraping snapshot Orderbook terakhir untuk seluruh/sebagian emiten (digunakan sa
         {
           "symbol": "BBCA",
           "lastPrice": 5500,
+          "priceChangePct": 1.25,
           "marketSession": "AFTER_HOURS",
           "orderbookCount": 10,
-          "sessionId": 31
+          "sessionId": 31,
+          "durationMs": 3100,
+          "durationSeconds": 3.1
         }
-      ]
+      ],
+      "failedList": []
     }
   }
   ```
@@ -453,14 +480,17 @@ Register-ScheduledTask -TaskName "StockbitDailyBrokerSummary" -Action $actionBs 
 
 ---
 
-## 🛡 Strategi CDP WebSocket & Throttling 30 Detik
+## 🛡 Strategi CDP WebSocket, Worker Pool Paralel & Throttling 30 Detik
 
-1. **Efisiensi Memori & Bandwidth:**
-   Saat membuka tab emiten untuk streaming, resource berat seperti gambar (`image`), font (`font`), dan media otomatis diblokir via `setRequestInterception(true)`.
-2. **Kombinasi CDP Frame + DOM Observer:**
+1. **Eksekusi Paralel Maksimal 4 Tab & Staggered Start:**
+   - Capture statis (`BROKSUM` dan fallback `ORDERBOOK`) memakai pola *Reusable Tab Worker Pool* hingga maksimal 4 tab paralel (`MAX_CONCURRENT_TABS=4`) yang menggunakan ulang tab worker untuk seluruh antrean emiten.
+   - Mode streaming (`stream:orderbook`) membuka maksimal 4 tab paralel (`MAX_STREAM_SYMBOLS=4`) dengan *staggered start* (`500–1000 ms`) untuk menghindari rate-limit/WAF Stockbit.
+2. **Efisiensi Memori & Bandwidth:**
+   Saat membuka tab emiten untuk snapshot maupun streaming, resource berat seperti gambar (`image`), font (`font`), dan media otomatis diblokir via `setRequestInterception(true)`.
+3. **Kombinasi CDP Frame + DOM Observer:**
    Stockbit memancarkan data harga dan tick transaksi via WebSocket. Parser mendengarkan event frame dan memperbarui state di memori. Jika terjadi perubahan tick atau perbedaan DOM pada antrean level 1–10, flag `isDirty` diaktifkan.
-3. **Penyimpanan Berkala (Throttling 30 Detik):**
-   Alih-alih melakukan penulisan database pada setiap tick milidetik yang menyebabkan lonjakan CPU/Disk, sistem melakukan *sampling snapshot* setiap 30 detik. Hanya emiten yang mengalami perubahan data yang disimpan ke database.
+4. **Penyimpanan Berkala (Throttling 30 Detik) & Pencatatan Durasi:**
+   Alih-alih melakukan penulisan database pada setiap tick milidetik yang menyebabkan lonjakan CPU/Disk, sistem melakukan *sampling snapshot* setiap 30 detik melalui satu timer throttling global, dan mencatat akurasi durasi eksekusi hingga transaksi MySQL selesai.
 
 ---
 
