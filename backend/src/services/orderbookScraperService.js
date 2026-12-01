@@ -10,6 +10,7 @@ import {
   closePagesCleanly,
   getMaxConcurrentTabs,
   runParallelTabWorkerPool,
+  formatParallelBatchLog,
 } from './browserService.js';
 
 /**
@@ -18,6 +19,7 @@ import {
  * @returns {Promise<Array<string>>}
  */
 export async function getWatchlistSymbols(page) {
+  const wlStart = performance.now();
   console.log('📋 Mengambil daftar emiten dari https://stockbit.com/watchlist...');
 
   await page.goto('https://stockbit.com/watchlist', {
@@ -73,7 +75,8 @@ export async function getWatchlistSymbols(page) {
     return Array.from(new Set(result));
   });
 
-  console.log(`✅ Ditemukan ${symbols.length} emiten pada watchlist: ${symbols.join(', ')}`);
+  const wlSeconds = ((performance.now() - wlStart) / 1000).toFixed(2);
+  console.log(`✅ Ditemukan ${symbols.length} emiten pada watchlist dalam ${wlSeconds} detik: ${symbols.join(', ')}`);
   return symbols;
 }
 
@@ -290,6 +293,7 @@ export async function captureOrderbookSnapshotOnly(
 
   let browser;
   let isConnected = false;
+  const startedAt = new Date().toISOString();
   const batchStartTime = performance.now();
 
   try {
@@ -338,6 +342,8 @@ export async function captureOrderbookSnapshotOnly(
       betweenTaskDelayRangeMs,
       modeLabel: 'ORDERBOOK',
       batchStartTime,
+      startedAt,
+      logSummary: false,
       applyCookiesFn,
       setupPageFn: setupScraperPageFn,
       processSymbol: async ({ page, symbol }) => {
@@ -366,11 +372,43 @@ export async function captureOrderbookSnapshotOnly(
       },
     });
 
+    await closeBrowserSessionFn(browser, isConnected, []);
+    console.log(
+      isConnected
+        ? '🔌 Koneksi Chrome remote debugging [Snapshot] berhasil diputus.'
+        : '🔒 Browser instance Chromium [Snapshot] berhasil ditutup.'
+    );
+    browser = null;
+
+    const totalElapsedMs = Math.max(0, performance.now() - batchStartTime);
+    const totalDurationMs = Math.round(totalElapsedMs);
+    const durationSeconds = Number((totalElapsedMs / 1000).toFixed(2));
+    const avgDurationPerSymbolSeconds =
+      poolResult.totalProcessed > 0 ? Number((totalElapsedMs / 1000 / poolResult.totalProcessed).toFixed(2)) : 0;
+    const finishedAt = new Date().toISOString();
+
+    console.log(
+      formatParallelBatchLog({
+        modeLabel: 'ORDERBOOK',
+        successCount: poolResult.successCount,
+        totalProcessed: poolResult.totalProcessed,
+        concurrencyUsed: poolResult.concurrencyUsed,
+        durationSeconds,
+        setupDurationSeconds: poolResult.setupDurationSeconds,
+        parallelDurationSeconds: poolResult.parallelDurationSeconds,
+        avgDurationPerSymbolSeconds,
+      })
+    );
+
     return {
       success: true,
       captureType: 'ORDERBOOK',
       isFallback: true,
       ...poolResult,
+      finishedAt,
+      totalDurationMs,
+      durationSeconds,
+      avgDurationPerSymbolSeconds,
     };
   } finally {
     if (browser) {

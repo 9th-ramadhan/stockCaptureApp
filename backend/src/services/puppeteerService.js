@@ -47,6 +47,7 @@ export {
   setupScraperPage,
   closePagesCleanly,
   closeBrowserSession,
+  formatParallelBatchLog,
   runParallelTabWorkerPool,
 } from './browserService.js';
 

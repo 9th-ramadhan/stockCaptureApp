@@ -1,6 +1,7 @@
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import { performance } from 'perf_hooks';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -75,12 +76,15 @@ export function isPastClosingTime(date = new Date()) {
 }
 
 /**
- * Memformat ringkasan hasil eksekusi batch (jumlah tab paralel, waktu total, dan rata-rata/emiten).
+ * Memformat ringkasan hasil eksekusi batch menggunakan waktu wall-clock end-to-end
+ * (awal operasi hingga seluruh operasi selesai, bukan penjumlahan waktu tiap worker).
  *
  * @param {Object|null|undefined} result
+ * @param {Object} [options={}]
+ * @param {number|null} [options.wallClockSeconds=null]
  * @returns {string}
  */
-export function formatBatchExecutionSummary(result) {
+export function formatBatchExecutionSummary(result, { wallClockSeconds = null } = {}) {
   if (!result || typeof result !== 'object') {
     return 'Selesai';
   }
@@ -88,13 +92,25 @@ export function formatBatchExecutionSummary(result) {
   const success = result.successCount ?? 0;
   const failed = result.failedCount ?? 0;
   const tabs = result.concurrencyUsed ?? 1;
+  const effectiveTotalSeconds = typeof wallClockSeconds === 'number' ? wallClockSeconds : result.durationSeconds;
   const durationStr =
-    typeof result.durationSeconds === 'number' ? `${result.durationSeconds.toFixed(2)}s` : `${result.durationSeconds ?? '-'}s`;
+    typeof effectiveTotalSeconds === 'number'
+      ? `${effectiveTotalSeconds.toFixed(2)}s`
+      : `${effectiveTotalSeconds ?? '-'}s`;
   const avgStr =
     typeof result.avgDurationPerSymbolSeconds === 'number'
-      ? `, rata-rata ${result.avgDurationPerSymbolSeconds.toFixed(2)}s/emiten`
-      : '';
-  return `Total: ${total}, Sukses: ${success}, Gagal: ${failed} | Tab Paralel: ${tabs} | Waktu: ${durationStr}${avgStr}`;
+      ? `${result.avgDurationPerSymbolSeconds.toFixed(2)}s/emiten`
+      : null;
+
+  if (typeof result.setupDurationSeconds === 'number' && typeof result.parallelDurationSeconds === 'number') {
+    const setupStr = `${result.setupDurationSeconds.toFixed(2)}s`;
+    const parallelStr = `${result.parallelDurationSeconds.toFixed(2)}s`;
+    const avgPart = avgStr ? `, Efektif: ${avgStr}` : '';
+    return `Total: ${total}, Sukses: ${success}, Gagal: ${failed} | Tab Paralel: ${tabs} | Waktu Total: ${durationStr} (Setup: ${setupStr}, Paralel: ${parallelStr}${avgPart})`;
+  }
+
+  const fallbackAvg = avgStr ? `, rata-rata ${avgStr}` : '';
+  return `Total: ${total}, Sukses: ${success}, Gagal: ${failed} | Tab Paralel: ${tabs} | Waktu Total: ${durationStr}${fallbackAvg}`;
 }
 
 /**
@@ -117,6 +133,7 @@ export async function executeHybridTask({
   inProcessFn,
 }) {
   const { writeLog } = createTaskLogger(logFileName);
+  const cliStartTime = performance.now();
 
   writeLog('====================================================');
   writeLog(taskTitle);
@@ -137,7 +154,8 @@ export async function executeHybridTask({
       });
       const data = await res.json();
       if (res.ok) {
-        writeLog(`✅ Eksekusi API Berhasil! ${formatBatchExecutionSummary(data.data)}`);
+        const wallClockSeconds = Number(((performance.now() - cliStartTime) / 1000).toFixed(2));
+        writeLog(`✅ Eksekusi API Berhasil! ${formatBatchExecutionSummary(data.data, { wallClockSeconds })}`);
         executedViaApi = true;
         process.exit(0);
       } else {
@@ -155,10 +173,11 @@ export async function executeHybridTask({
     try {
       const pool = (await import('../config/db.js')).default;
       const result = await inProcessFn();
+      const wallClockSeconds = Number(((performance.now() - cliStartTime) / 1000).toFixed(2));
       if (result) {
-        writeLog(`✅ Eksekusi Mandiri Selesai! ${formatBatchExecutionSummary(result)}`);
+        writeLog(`✅ Eksekusi Mandiri Selesai! ${formatBatchExecutionSummary(result, { wallClockSeconds })}`);
       } else {
-        writeLog(`✅ Eksekusi Mandiri Selesai!`);
+        writeLog(`✅ Eksekusi Mandiri Selesai! (${wallClockSeconds.toFixed(2)}s)`);
       }
       await pool.end();
       process.exit(0);

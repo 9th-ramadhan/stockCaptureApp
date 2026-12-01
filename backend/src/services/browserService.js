@@ -277,6 +277,33 @@ export async function closeBrowserSession(browser, isConnected = false, pagesToC
 }
 
 /**
+ * Memformat baris log ringkasan eksekusi paralel berdasarkan waktu wall-clock end-to-end.
+ *
+ * @param {Object} stats
+ * @returns {string}
+ */
+export function formatParallelBatchLog({
+  modeLabel = 'CAPTURE',
+  successCount = 0,
+  totalProcessed = 0,
+  concurrencyUsed = 0,
+  durationSeconds = 0,
+  setupDurationSeconds = 0,
+  parallelDurationSeconds = 0,
+  avgDurationPerSymbolSeconds = 0,
+}) {
+  const totalStr = Number(durationSeconds || 0).toFixed(2);
+  const setupStr = Number(setupDurationSeconds || 0).toFixed(2);
+  const parallelStr = Number(parallelDurationSeconds || 0).toFixed(2);
+  const avgStr = Number(avgDurationPerSymbolSeconds || 0).toFixed(2);
+
+  if (Number(setupDurationSeconds) > 0) {
+    return `\n🏁 [${modeLabel}] Selesai ${successCount}/${totalProcessed} emiten (${concurrencyUsed} tab paralel) | Waktu Total Operasi: ${totalStr} detik (Setup/Watchlist: ${setupStr}s, Eksekusi Paralel: ${parallelStr}s, Efektif: ${avgStr} detik/emiten)`;
+  }
+  return `\n🏁 [${modeLabel}] Selesai ${successCount}/${totalProcessed} emiten (${concurrencyUsed} tab paralel) | Waktu Total Operasi: ${totalStr} detik (Efektif: ${avgStr} detik/emiten)`;
+}
+
+/**
  * Menjalankan pool worker tab paralel yang dapat digunakan ulang (Reusable Tab Worker Pool).
  * Setiap worker membuka tepat 1 tab (dengan staggered start 500-1000 ms), mengonsumsi antrean
  * emiten secara bersama, mengisolasi error per emiten, membatalkan seluruh worker bila sesi 401,
@@ -293,6 +320,8 @@ export async function closeBrowserSession(browser, isConnected = false, pagesToC
  * @param {[number, number]} [options.betweenTaskDelayRangeMs=[300, 700]]
  * @param {string} [options.modeLabel='CAPTURE']
  * @param {number} [options.batchStartTime]
+ * @param {string|null} [options.startedAt]
+ * @param {boolean} [options.logSummary=true]
  * @param {(page: import('puppeteer').Page) => Promise<any>} [options.applyCookiesFn]
  * @param {Function} [options.setupPageFn=setupScraperPage]
  * @param {(ctx: {page: import('puppeteer').Page, symbol: string, workerId: number, index: number, total: number}) => Promise<any>} options.processSymbol
@@ -309,6 +338,8 @@ export async function runParallelTabWorkerPool({
   betweenTaskDelayRangeMs = [300, 700],
   modeLabel = 'CAPTURE',
   batchStartTime = null,
+  startedAt = null,
+  logSummary = true,
   applyCookiesFn = null,
   setupPageFn = setupScraperPage,
   processSymbol,
@@ -318,6 +349,7 @@ export async function runParallelTabWorkerPool({
   }
 
   const effectiveBatchStart = typeof batchStartTime === 'number' ? batchStartTime : performance.now();
+  const effectiveStartedAt = startedAt || new Date().toISOString();
   const uniqueSymbols = Array.from(
     new Set(
       (Array.isArray(symbols) ? symbols : [])
@@ -444,6 +476,9 @@ export async function runParallelTabWorkerPool({
     }
   };
 
+  const poolStartTime = performance.now();
+  const setupElapsedMs = Math.max(0, poolStartTime - effectiveBatchStart);
+
   try {
     if (workerCount > 0) {
       await Promise.allSettled(
@@ -458,18 +493,43 @@ export async function runParallelTabWorkerPool({
     throw abortedAuthError;
   }
 
-  const totalElapsedMs = performance.now() - effectiveBatchStart;
+  const poolEndTime = performance.now();
+  const finishedAt = new Date().toISOString();
+  const parallelElapsedMs = Math.max(0, poolEndTime - poolStartTime);
+  const totalElapsedMs = Math.max(0, poolEndTime - effectiveBatchStart);
+
+  const setupDurationMs = Math.round(setupElapsedMs);
+  const setupDurationSeconds = Number((setupElapsedMs / 1000).toFixed(2));
+  const parallelDurationMs = Math.round(parallelElapsedMs);
+  const parallelDurationSeconds = Number((parallelElapsedMs / 1000).toFixed(2));
   const totalDurationMs = Math.round(totalElapsedMs);
   const durationSeconds = Number((totalElapsedMs / 1000).toFixed(2));
   const avgDurationPerSymbolSeconds =
     uniqueSymbols.length > 0 ? Number((totalElapsedMs / 1000 / uniqueSymbols.length).toFixed(2)) : 0;
 
-  console.log(
-    `\n🏁 [${modeLabel}] Selesai ${successList.length}/${uniqueSymbols.length} emiten menggunakan ${workerCount} tab paralel dalam ${durationSeconds.toFixed(2)} detik (rata-rata ${avgDurationPerSymbolSeconds.toFixed(2)} detik/emiten)`
-  );
+  if (logSummary) {
+    console.log(
+      formatParallelBatchLog({
+        modeLabel,
+        successCount: successList.length,
+        totalProcessed: uniqueSymbols.length,
+        concurrencyUsed: workerCount,
+        durationSeconds,
+        setupDurationSeconds,
+        parallelDurationSeconds,
+        avgDurationPerSymbolSeconds,
+      })
+    );
+  }
 
   return {
+    startedAt: effectiveStartedAt,
+    finishedAt,
     concurrencyUsed: workerCount,
+    setupDurationMs,
+    setupDurationSeconds,
+    parallelDurationMs,
+    parallelDurationSeconds,
     totalDurationMs,
     durationSeconds,
     avgDurationPerSymbolSeconds,

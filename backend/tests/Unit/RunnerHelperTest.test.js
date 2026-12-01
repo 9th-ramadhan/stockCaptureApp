@@ -39,7 +39,27 @@ describe('RunnerHelperTest (Unit)', () => {
     assert.match(summary, /Sukses: 9/);
     assert.match(summary, /Gagal: 1/);
     assert.match(summary, /Tab Paralel: 4/);
-    assert.match(summary, /12\.85s/);
+    assert.match(summary, /Waktu Total: 12\.85s/);
     assert.match(summary, /1\.29s\/emiten/);
+  });
+
+  it('formatBatchExecutionSummary harus menampilkan breakdown Setup vs Paralel dan mendukung override wallClockSeconds', () => {
+    const summary = formatBatchExecutionSummary(
+      {
+        totalProcessed: 4,
+        successCount: 4,
+        failedCount: 0,
+        concurrencyUsed: 4,
+        setupDurationSeconds: 6.2,
+        parallelDurationSeconds: 5.4,
+        durationSeconds: 11.6,
+        avgDurationPerSymbolSeconds: 2.9,
+      },
+      { wallClockSeconds: 11.95 }
+    );
+    assert.match(summary, /Waktu Total: 11\.95s/);
+    assert.match(summary, /Setup: 6\.20s/);
+    assert.match(summary, /Paralel: 5\.40s/);
+    assert.match(summary, /Efektif: 2\.90s\/emiten/);
   });
 });

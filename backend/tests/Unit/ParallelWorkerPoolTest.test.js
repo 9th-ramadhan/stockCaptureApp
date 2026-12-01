@@ -190,6 +190,13 @@ describe('ParallelWorkerPoolTest (Unit)', () => {
     assert.strictEqual(broksumRes.captureType, 'BROKSUM');
     assert.strictEqual(broksumRes.concurrencyUsed, 2);
     assert.strictEqual(broksumRes.successCount, 3);
+    assert.ok(typeof broksumRes.startedAt === 'string');
+    assert.ok(typeof broksumRes.finishedAt === 'string');
+    assert.ok(typeof broksumRes.setupDurationMs === 'number');
+    assert.ok(typeof broksumRes.setupDurationSeconds === 'number');
+    assert.ok(typeof broksumRes.parallelDurationMs === 'number');
+    assert.ok(typeof broksumRes.parallelDurationSeconds === 'number');
+    assert.ok(broksumRes.totalDurationMs >= broksumRes.parallelDurationMs);
     assert.strictEqual(mockBroksum.wasBrowserDisconnected(), true);
     assert.strictEqual(mockBroksum.wasBrowserClosed(), false);
     for (const p of mockBroksum.createdPages) {
@@ -219,7 +226,39 @@ describe('ParallelWorkerPoolTest (Unit)', () => {
     assert.strictEqual(obRes.isFallback, true);
     assert.strictEqual(obRes.concurrencyUsed, 2);
     assert.strictEqual(obRes.successCount, 2);
+    assert.ok(typeof obRes.startedAt === 'string');
+    assert.ok(typeof obRes.finishedAt === 'string');
+    assert.ok(typeof obRes.setupDurationMs === 'number');
+    assert.ok(typeof obRes.parallelDurationMs === 'number');
+    assert.ok(obRes.totalDurationMs >= obRes.parallelDurationMs);
     assert.strictEqual(mockOb.wasBrowserDisconnected(), true);
     assert.strictEqual(mockOb.wasBrowserClosed(), false);
+  });
+
+  it('totalDurationMs dan parallelDurationMs harus mengukur waktu wall-clock paralel, bukan penjumlahan waktu tiap worker', async () => {
+    const mock = createMockBrowser();
+    const result = await runParallelTabWorkerPool({
+      symbols: ['BBCA', 'BBRI', 'TLKM', 'BMRI'],
+      browser: mock.browser,
+      maxConcurrency: 4,
+      staggerRangeMs: [0, 0],
+      betweenTaskDelayRangeMs: [0, 0],
+      modeLabel: 'BROKSUM',
+      processSymbol: async ({ page }) => {
+        await new Promise((r) => setTimeout(r, 80));
+        return { sessionId: page.id };
+      },
+    });
+
+    const sumWorkerMs = result.successList.reduce((acc, item) => acc + item.durationMs, 0);
+    assert.ok(sumWorkerMs >= 280, `Jumlah durasi per worker (${sumWorkerMs}ms) harus >= 280ms`);
+    assert.ok(
+      result.totalDurationMs < sumWorkerMs,
+      `Waktu total wall-clock (${result.totalDurationMs}ms) harus lebih kecil dari sum worker (${sumWorkerMs}ms)`
+    );
+    assert.ok(
+      result.parallelDurationMs < sumWorkerMs,
+      `Waktu paralel wall-clock (${result.parallelDurationMs}ms) harus lebih kecil dari sum worker (${sumWorkerMs}ms)`
+    );
   });
 });

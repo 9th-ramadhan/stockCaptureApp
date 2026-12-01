@@ -253,11 +253,12 @@ export async function flushDirtyOrderbooksToDb({ _deps = {} } = {}) {
       };
     }
 
+    const elapsedMs = performance.now() - flushStart;
     return {
       savedCount: 0,
       savedSymbols: [],
-      flushDurationMs: Math.round(performance.now() - flushStart),
-      flushDurationSeconds: Number(((performance.now() - flushStart) / 1000).toFixed(2)),
+      flushDurationMs: Math.round(elapsedMs),
+      flushDurationSeconds: Number((elapsedMs / 1000).toFixed(2)),
     };
   } finally {
     streamingState.isFlushing = false;

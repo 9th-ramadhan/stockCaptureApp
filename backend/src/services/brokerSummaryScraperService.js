@@ -9,6 +9,7 @@ import {
   closePagesCleanly,
   getMaxConcurrentTabs,
   runParallelTabWorkerPool,
+  formatParallelBatchLog,
 } from './browserService.js';
 import { getWatchlistSymbols } from './orderbookScraperService.js';
 
@@ -308,6 +309,7 @@ export async function captureBrokerSummaryOnly(
 
   let browser;
   let isConnected = false;
+  const startedAt = new Date().toISOString();
   const batchStartTime = performance.now();
 
   try {
@@ -356,6 +358,8 @@ export async function captureBrokerSummaryOnly(
       betweenTaskDelayRangeMs,
       modeLabel: 'BROKSUM',
       batchStartTime,
+      startedAt,
+      logSummary: false,
       applyCookiesFn,
       setupPageFn: setupScraperPageFn,
       processSymbol: async ({ page, symbol }) => {
@@ -383,10 +387,42 @@ export async function captureBrokerSummaryOnly(
       },
     });
 
+    await closeBrowserSessionFn(browser, isConnected, []);
+    console.log(
+      isConnected
+        ? '🔌 Koneksi Chrome remote debugging [Mode 1] berhasil diputus.'
+        : '🔒 Browser instance Chromium [Mode 1] berhasil ditutup.'
+    );
+    browser = null;
+
+    const totalElapsedMs = Math.max(0, performance.now() - batchStartTime);
+    const totalDurationMs = Math.round(totalElapsedMs);
+    const durationSeconds = Number((totalElapsedMs / 1000).toFixed(2));
+    const avgDurationPerSymbolSeconds =
+      poolResult.totalProcessed > 0 ? Number((totalElapsedMs / 1000 / poolResult.totalProcessed).toFixed(2)) : 0;
+    const finishedAt = new Date().toISOString();
+
+    console.log(
+      formatParallelBatchLog({
+        modeLabel: 'BROKSUM',
+        successCount: poolResult.successCount,
+        totalProcessed: poolResult.totalProcessed,
+        concurrencyUsed: poolResult.concurrencyUsed,
+        durationSeconds,
+        setupDurationSeconds: poolResult.setupDurationSeconds,
+        parallelDurationSeconds: poolResult.parallelDurationSeconds,
+        avgDurationPerSymbolSeconds,
+      })
+    );
+
     return {
       success: true,
       captureType: 'BROKSUM',
       ...poolResult,
+      finishedAt,
+      totalDurationMs,
+      durationSeconds,
+      avgDurationPerSymbolSeconds,
     };
   } finally {
     if (browser) {
