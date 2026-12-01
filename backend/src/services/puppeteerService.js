@@ -91,6 +91,11 @@ export {
 // 5. Re-export Streaming Real-Time Orderbook (Mode 2)
 export {
   streamingState,
+  orderbookEvents,
+  buildOrderbookUpdatePayload,
+  emitOrderbookUpdate,
+  clearEmitThrottleTimers,
+  getLiveOrderbookSnapshot,
   handleWebSocketFrame,
   flushDirtyOrderbooksToDb,
   checkMarketClosingTime,

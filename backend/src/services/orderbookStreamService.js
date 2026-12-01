@@ -1,4 +1,5 @@
 import { performance } from 'perf_hooks';
+import { EventEmitter } from 'events';
 import { saveOrderbookToStaging, finalizeOrderbookStaging } from '../models/stockModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import { parseAbbreviatedNumber } from '../utils/formatters.js';
@@ -14,6 +15,127 @@ import {
 } from './browserService.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
+
+/**
+ * EventEmitter real-time untuk mendorong pembaruan Orderbook dan flush ke SSE klien
+ */
+export const orderbookEvents = new EventEmitter();
+orderbookEvents.setMaxListeners(50);
+
+const DEFAULT_LIVE_EMIT_THROTTLE_MS = 250;
+const emitThrottleMap = new Map(); // symbol -> { lastEmittedAt, timer, pendingPayload }
+
+function resolveLiveEmitThrottleMs(overrideThrottleMs) {
+  if (overrideThrottleMs !== undefined && overrideThrottleMs !== null) {
+    return Math.max(0, Number(overrideThrottleMs) || 0);
+  }
+  const envVal = process.env.LIVE_EMIT_THROTTLE_MS;
+  if (envVal !== undefined && envVal !== '') {
+    const parsed = Number(envVal);
+    if (!Number.isNaN(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return DEFAULT_LIVE_EMIT_THROTTLE_MS;
+}
+
+/**
+ * Membangun payload standar untuk event `orderbook_update`
+ * @param {string} symbol
+ * @param {Object} state
+ * @param {Object} [options={}]
+ */
+export function buildOrderbookUpdatePayload(symbol, state, { marketSessionFn = getMarketSession } = {}) {
+  return {
+    symbol,
+    lastPrice: state?.lastPrice ?? null,
+    priceChangePct: state?.priceChangePct ?? null,
+    marketSession: marketSessionFn(),
+    orderbook: Array.isArray(state?.orderbookList) ? state.orderbookList.slice(0, 10) : [],
+    capturedAt: state?.lastUpdated || new Date().toISOString(),
+  };
+}
+
+/**
+ * Memancarkan event `orderbook_update` dengan micro-throttle (leading + trailing) per emiten
+ * agar UI tetap instan namun tidak kewalahan saat burst frame WebSocket masuk.
+ */
+export function emitOrderbookUpdate(
+  symbol,
+  state,
+  { throttleMs, immediate = false, marketSessionFn = getMarketSession } = {}
+) {
+  const payload = buildOrderbookUpdatePayload(symbol, state, { marketSessionFn });
+  const effectiveThrottleMs = resolveLiveEmitThrottleMs(throttleMs);
+  const now = Date.now();
+
+  let entry = emitThrottleMap.get(symbol);
+  if (!entry) {
+    entry = { lastEmittedAt: 0, timer: null, pendingPayload: null };
+    emitThrottleMap.set(symbol, entry);
+  }
+
+  const elapsed = now - entry.lastEmittedAt;
+  if (immediate || effectiveThrottleMs <= 0 || elapsed >= effectiveThrottleMs) {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    entry.lastEmittedAt = now;
+    entry.pendingPayload = null;
+    orderbookEvents.emit('orderbook_update', payload);
+    return payload;
+  }
+
+  entry.pendingPayload = payload;
+  if (!entry.timer) {
+    const waitMs = Math.max(1, effectiveThrottleMs - elapsed);
+    entry.timer = setTimeout(() => {
+      const latest = entry.pendingPayload;
+      entry.timer = null;
+      entry.pendingPayload = null;
+      if (latest) {
+        entry.lastEmittedAt = Date.now();
+        orderbookEvents.emit('orderbook_update', latest);
+      }
+    }, waitMs);
+    if (typeof entry.timer.unref === 'function') {
+      entry.timer.unref();
+    }
+  }
+
+  return payload;
+}
+
+/**
+ * Membersihkan seluruh timer pending micro-throttle
+ */
+export function clearEmitThrottleTimers() {
+  for (const entry of emitThrottleMap.values()) {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+    }
+  }
+  emitThrottleMap.clear();
+}
+
+/**
+ * Mengambil snapshot kondisi terkini seluruh emiten di `latestOrderbookMap` untuk SSE initial event
+ */
+export function getLiveOrderbookSnapshot({ marketSessionFn = getMarketSession } = {}) {
+  return {
+    status: getRealtimeOrderbookStatus(),
+    items: Array.from(streamingState.latestOrderbookMap.values()).map((state) => ({
+      symbol: state.symbol,
+      lastPrice: state.lastPrice ?? null,
+      priceChangePct: state.priceChangePct ?? null,
+      marketSession: marketSessionFn(),
+      orderbook: Array.isArray(state.orderbookList) ? state.orderbookList.slice(0, 10) : [],
+      capturedAt: state.lastUpdated || null,
+    })),
+    sentAt: new Date().toISOString(),
+  };
+}
 
 /**
  * State global in-memory untuk streaming real-time Orderbook
@@ -127,6 +249,7 @@ export function handleWebSocketFrame(symbol, payloadData) {
   if (hasUpdate) {
     existing.isDirty = true;
     existing.lastUpdated = new Date().toISOString();
+    emitOrderbookUpdate(symbol, existing);
   }
 }
 
@@ -184,6 +307,7 @@ export async function flushDirtyOrderbooksToDb({ _deps = {} } = {}) {
             state.orderbookList = formattedList;
             state.isDirty = true;
             state.lastUpdated = new Date().toISOString();
+            emitOrderbookUpdate(symbol, state, { marketSessionFn: getMarketSessionFn });
           }
         } catch {
           // Abaikan error evaluasi DOM individual
@@ -242,6 +366,17 @@ export async function flushDirtyOrderbooksToDb({ _deps = {} } = {}) {
       streamingState.lastFlushDurationMs = flushDurationMs;
       streamingState.lastFlushDurationSeconds = flushDurationSeconds;
       streamingState.lastFlushTime = new Date().toISOString();
+
+      orderbookEvents.emit('flush_complete', {
+        flushCount: streamingState.flushCount,
+        savedCount: savedSymbols.length,
+        savedSymbols,
+        flushDurationMs,
+        flushDurationSeconds,
+        lastFlushTime: streamingState.lastFlushTime,
+        totalSessionsSaved: streamingState.totalSessionsSaved,
+        marketSession: getMarketSessionFn(),
+      });
 
       console.log(
         `💾 [Flush #${streamingState.flushCount}] ${savedSymbols.length} emiten (${savedSymbols.join(', ')}) berhasil dicatat ke Staging DB dalam ${flushDurationSeconds.toFixed(2)} detik`
@@ -376,6 +511,7 @@ export async function startRealtimeOrderbookStream(
   streamingState.pages.clear();
   streamingState.cdpClients.clear();
   streamingState.latestOrderbookMap.clear();
+  clearEmitThrottleTimers();
 
   try {
     // 1. Tentukan daftar target emiten
@@ -545,6 +681,8 @@ export async function startRealtimeOrderbookStream(
       checkMarketClosingTime();
     }, 60000);
 
+    orderbookEvents.emit('stream_status', getRealtimeOrderbookStatus());
+
     return {
       status: 'started',
       message: 'Streaming real-time Orderbook berhasil dimulai',
@@ -640,6 +778,8 @@ export async function stopRealtimeOrderbookStream(
 
   streamingState.isRunning = false;
   streamingState.isFlushing = false;
+  clearEmitThrottleTimers();
+  orderbookEvents.emit('stream_status', getRealtimeOrderbookStatus());
   console.log('✅ Real-Time Orderbook Stream berhasil dihentikan secara bersih.');
 
   let stagingFinalization = null;
