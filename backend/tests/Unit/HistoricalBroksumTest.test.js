@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   parseBroksumApiResponse,
+  extractBrokerSummaryOnly,
   captureBrokerSummaryOnly,
 } from '../../src/services/brokerSummaryScraperService.js';
 import { setupScraperPage } from '../../src/services/browserService.js';
@@ -172,5 +173,97 @@ describe('HistoricalBroksumTest (Unit)', () => {
         }),
       (err) => err.statusCode === 400
     );
+  });
+
+  it('captureBrokerSummaryOnly mode harian harus melewati penyimpanan DB jika broksumList kosong (0 broker)', async () => {
+    const mock = createHistoricalMockBrowser();
+    let saveCalled = 0;
+
+    const result = await captureBrokerSummaryOnly(['BBCA', 'BBRI'], {
+      maxConcurrency: 2,
+      _deps: {
+        openBrowserSessionFn: async () => ({ browser: mock.browser, isConnected: true }),
+        setupScraperPageFn: setupScraperPage,
+        extractBrokerSummaryFn: async (_page, symbol) => ({
+          stockCode: symbol,
+          lastPrice: 6125,
+          priceChangePct: 1.25,
+          tradeDate: '2026-12-02',
+          isHolidayOrNoData: true,
+          broksumList: [],
+        }),
+        saveStockCaptureFn: async () => {
+          saveCalled += 1;
+          return { sessionId: saveCalled };
+        },
+        staggerRangeMs: [0, 0],
+        betweenTaskDelayRangeMs: [0, 0],
+      },
+    });
+
+    assert.strictEqual(saveCalled, 0);
+    assert.strictEqual(result.successCount, 0);
+    assert.strictEqual(result.skippedCount, 2);
+    assert.strictEqual(result.skippedList.length, 2);
+    assert.strictEqual(result.skippedList[0].reason, 'NO_DATA_OR_MARKET_OPEN');
+  });
+
+  it('extractBrokerSummaryOnly harus menangkap data broker dari response API marketdetectors meskipun DOM masih kosong', async () => {
+    const responseListeners = [];
+    const mockPage = {
+      url: () => 'https://stockbit.com/symbol/BBCA',
+      on: (event, fn) => {
+        if (event === 'response') responseListeners.push(fn);
+      },
+      off: (event, fn) => {
+        if (event === 'response') {
+          const idx = responseListeners.indexOf(fn);
+          if (idx >= 0) responseListeners.splice(idx, 1);
+        }
+      },
+      goto: async () => {
+        for (const fn of responseListeners) {
+          await fn({
+            url: () => 'https://exodus.stockbit.com/marketdetectors/BBCA?from=2026-12-01&to=2026-12-01',
+            status: () => 200,
+            json: async () => ({
+              data: {
+                from: '2026-12-01',
+                to: '2026-12-01',
+                broker_summary: {
+                  brokers_buy: [
+                    { netbs_broker_code: 'YP', type: 'Lokal', blot: 1500, bval: 900000000, netbs_buy_avg_price: 6000 },
+                  ],
+                  brokers_sell: [],
+                },
+              },
+            }),
+          });
+        }
+      },
+      waitForSelector: async () => {},
+      evaluate: async () => ({
+        lastPriceRaw: '6125',
+        priceChangePctRaw: '+1.25%',
+        rawTradeDate: '',
+        hasNoDataText: false,
+        isLoading: false,
+        rawBuyerItems: [],
+        rawSellerItems: [],
+      }),
+    };
+
+    const res = await extractBrokerSummaryOnly(mockPage, 'BBCA', {
+      settleTimeoutMs: 500,
+      pollIntervalMs: 50,
+    });
+
+    assert.strictEqual(res.stockCode, 'BBCA');
+    assert.strictEqual(res.tradeDate, '2026-12-01');
+    assert.strictEqual(res.lastPrice, 6125);
+    assert.strictEqual(res.broksumList.length, 1);
+    assert.strictEqual(res.broksumList[0].brokerCode, 'YP');
+    assert.strictEqual(res.isHolidayOrNoData, false);
+    assert.strictEqual(responseListeners.length, 0);
   });
 });

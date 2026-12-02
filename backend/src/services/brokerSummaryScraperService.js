@@ -1,7 +1,7 @@
 import { performance } from 'perf_hooks';
 import { saveStockCapture } from '../models/stockModel.js';
-import { parseAbbreviatedNumber, parseTradeDate, randomDelay } from '../utils/formatters.js';
-import { validateAndResolveDateRange } from '../utils/marketScheduleHelper.js';
+import { parseAbbreviatedNumber, parseTradeDate, randomDelay, isValidSqlDate } from '../utils/formatters.js';
+import { validateAndResolveDateRange, getWitaDateString } from '../utils/marketScheduleHelper.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
 import {
   openBrowserSession,
@@ -645,58 +645,162 @@ export async function extractBrokerSummaryForDate(
 
 /**
  * Ekstraksi HANYA data Broker Summary pada halaman emiten (melewati parsing Orderbook)
+ * dengan intercept response API `marketdetectors` dan polling DOM hingga React selesai render.
  * @param {import('puppeteer').Page} page
  * @param {string} symbol - Kode saham (misal: 'BBCA')
+ * @param {Object} [options={}]
  * @returns {Promise<Object>}
  */
-export async function extractBrokerSummaryOnly(page, symbol) {
+export async function extractBrokerSummaryOnly(
+  page,
+  symbol,
+  { settleTimeoutMs = 5000, pollIntervalMs = 400 } = {}
+) {
   const stockCode = symbol.toUpperCase().trim();
   const url = `https://stockbit.com/symbol/${stockCode}`;
   console.log(`🔍 [Broksum Mode] Mengunjungi emiten: ${url}`);
 
-  await page.goto(url, {
-    waitUntil: 'domcontentloaded',
-    timeout: 30000,
-  });
+  let interceptedApiData = null;
+  let apiTradeDate = null;
+  let authStatusError = null;
 
-  // Jika terdeteksi dialihkan ke form login / OTP (cookies kedaluwarsa)
-  if (isAuthFlowUrl(page.url())) {
-    await ensurePageAuthenticated(page, url);
+  const onResponse = async (res) => {
+    try {
+      const resUrl = typeof res.url === 'function' ? res.url() : '';
+      if (!resUrl.includes('marketdetectors') || !resUrl.toUpperCase().includes(`/${stockCode}`)) {
+        return;
+      }
+
+      const status = typeof res.status === 'function' ? res.status() : 200;
+      if (status === 401 || status === 403) {
+        const err = new Error(`Sesi Stockbit kedaluwarsa (HTTP ${status}) saat mengambil Broksum ${stockCode}`);
+        err.isAuthError = true;
+        err.statusCode = 401;
+        authStatusError = err;
+        return;
+      }
+
+      if (status === 200 && typeof res.json === 'function') {
+        const json = await res.json();
+        const parsed = parseBroksumApiResponse(json);
+        if (parsed.broksumList.length > 0 || !interceptedApiData) {
+          interceptedApiData = parsed;
+        }
+        const root = json?.data || json;
+        const candidateDate = root?.from || root?.to;
+        if (typeof candidateDate === 'string' && isValidSqlDate(candidateDate.slice(0, 10))) {
+          apiTradeDate = candidateDate.slice(0, 10);
+        }
+      }
+    } catch {
+      // Abaikan error parsing response sekunder
+    }
+  };
+
+  if (typeof page.on === 'function') {
+    page.on('response', onResponse);
   }
 
-  // Tunggu container utama
   try {
-    await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
-  } catch {
-    const currentUrl = page.url();
-    if (isAuthFlowUrl(currentUrl)) {
+    await page.goto(url, {
+      waitUntil: 'domcontentloaded',
+      timeout: 30000,
+    });
+
+    // Jika terdeteksi dialihkan ke form login / OTP (cookies kedaluwarsa)
+    if (isAuthFlowUrl(page.url())) {
       await ensurePageAuthenticated(page, url);
-      await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
+    }
+
+    // Tunggu container utama
+    if (typeof page.waitForSelector === 'function') {
+      try {
+        await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
+      } catch {
+        const currentUrl = page.url();
+        if (isAuthFlowUrl(currentUrl)) {
+          await ensurePageAuthenticated(page, url);
+          await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
+        }
+      }
+    }
+
+    // Scroll secukupnya ke bawah untuk memicu lazy-render kartu Broker Summary
+    if (typeof page.evaluate === 'function') {
+      await page.evaluate(() => {
+        window.scrollBy(0, 800);
+        const mainContainer = document.querySelector('main#main-container');
+        if (mainContainer) mainContainer.scrollTop = 800;
+      });
+    }
+
+    // Polling ringan menunggu API marketdetectors atau DOM React selesai render
+    const pollStart = Date.now();
+    let domData = {
+      lastPrice: null,
+      priceChangePct: 0,
+      rawTradeDate: '',
+      hasNoDataText: false,
+      isLoading: false,
+      broksumList: [],
+    };
+
+    while (Date.now() - pollStart < settleTimeoutMs) {
+      if (authStatusError) {
+        throw authStatusError;
+      }
+
+      if (typeof page.evaluate === 'function') {
+        domData = await extractBroksumFromCurrentDom(page);
+      }
+
+      const elapsed = Date.now() - pollStart;
+      if (interceptedApiData && (domData.lastPrice !== null || elapsed >= 2000)) {
+        break;
+      }
+      if (domData.broksumList.length > 0 && domData.lastPrice !== null) {
+        break;
+      }
+      if (domData.hasNoDataText && !domData.isLoading && domData.lastPrice !== null) {
+        break;
+      }
+
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+
+    if (authStatusError) {
+      throw authStatusError;
+    }
+
+    let finalBroksumList = [];
+    if (interceptedApiData && interceptedApiData.broksumList.length > 0) {
+      finalBroksumList = interceptedApiData.broksumList;
+    } else if (domData.broksumList.length > 0) {
+      finalBroksumList = domData.broksumList;
+    }
+
+    const effectiveTradeDate =
+      apiTradeDate ||
+      (domData.rawTradeDate ? parseTradeDate(domData.rawTradeDate) : getWitaDateString());
+
+    return {
+      stockCode,
+      lastPrice: domData.lastPrice,
+      priceChangePct: domData.priceChangePct,
+      tradeDate: effectiveTradeDate,
+      isHolidayOrNoData: finalBroksumList.length === 0,
+      capturedAt: new Date().toISOString(),
+      captureType: 'BROKSUM',
+      orderbookList: [], // Melewati Orderbook sesuai spesifikasi Mode 1
+      broksumList: finalBroksumList,
+    };
+  } finally {
+    if (typeof page.off === 'function') {
+      page.off('response', onResponse);
+    } else if (typeof page.removeListener === 'function') {
+      page.removeListener('response', onResponse);
     }
   }
-
-  // Scroll secukupnya ke bawah untuk memicu lazy-render kartu Broker Summary
-  await page.evaluate(() => {
-    window.scrollBy(0, 800);
-    const mainContainer = document.querySelector('main#main-container');
-    if (mainContainer) mainContainer.scrollTop = 800;
-  });
-
-  await new Promise((r) => setTimeout(r, 1200));
-
-  const domData = await extractBroksumFromCurrentDom(page);
-  const effectiveTradeDate = parseTradeDate(domData.rawTradeDate);
-
-  return {
-    stockCode,
-    lastPrice: domData.lastPrice,
-    priceChangePct: domData.priceChangePct,
-    tradeDate: effectiveTradeDate,
-    capturedAt: new Date().toISOString(),
-    captureType: 'BROKSUM',
-    orderbookList: [], // Melewati Orderbook sesuai spesifikasi Mode 1
-    broksumList: domData.broksumList,
-  };
 }
 
 /**
@@ -814,6 +918,7 @@ export async function captureBrokerSummaryOnly(
     console.log(`🎯 [Mode 1] Total emiten yang akan diproses: ${targetSymbols.length}`);
 
     if (!dateInfo.isHistorical) {
+      const dailySkippedList = [];
       const poolResult = await runParallelTabWorkerPool({
         symbols: targetSymbols,
         browser,
@@ -831,6 +936,25 @@ export async function captureBrokerSummaryOnly(
         setupPageFn: setupScraperPageFn,
         processSymbol: async ({ page, symbol }) => {
           const broksumData = await extractBrokerSummaryFn(page, symbol);
+          const broksumList = Array.isArray(broksumData?.broksumList) ? broksumData.broksumList : [];
+
+          if (broksumList.length === 0) {
+            const tradeDate = broksumData?.tradeDate || getWitaDateString();
+            console.log(
+              `⏭️ [Broksum Harian] ${symbol} (${tradeDate}): 0 broker (belum tersedia / bursa masih berlangsung) — dilewati tanpa menyimpan sesi kosong.`
+            );
+            dailySkippedList.push({
+              symbol,
+              tradeDate,
+              reason: 'NO_DATA_OR_MARKET_OPEN',
+            });
+            return {
+              symbol,
+              skipped: true,
+              tradeDate,
+              broksumCount: 0,
+            };
+          }
 
           // Simpan ke database dengan capture_type = 'BROKSUM'
           const saveResult = await saveStockCaptureFn({
@@ -840,7 +964,7 @@ export async function captureBrokerSummaryOnly(
             tradeDate: broksumData.tradeDate,
             captureType: 'BROKSUM',
             orderbookList: [],
-            broksumList: broksumData.broksumList,
+            broksumList,
             isDailyFinal: 1,
           });
 
@@ -848,7 +972,7 @@ export async function captureBrokerSummaryOnly(
             symbol,
             lastPrice: broksumData.lastPrice,
             tradeDate: broksumData.tradeDate,
-            broksumCount: broksumData.broksumList.length,
+            broksumCount: broksumList.length,
             sessionId: saveResult.sessionId,
           };
         },
@@ -862,6 +986,7 @@ export async function captureBrokerSummaryOnly(
       );
       browser = null;
 
+      const dailySuccessList = (poolResult.successList || []).filter((item) => !item.skipped);
       const totalElapsedMs = Math.max(0, performance.now() - batchStartTime);
       const totalDurationMs = Math.round(totalElapsedMs);
       const durationSeconds = Number((totalElapsedMs / 1000).toFixed(2));
@@ -872,7 +997,7 @@ export async function captureBrokerSummaryOnly(
       console.log(
         formatParallelBatchLog({
           modeLabel: 'BROKSUM',
-          successCount: poolResult.successCount,
+          successCount: dailySuccessList.length,
           totalProcessed: poolResult.totalProcessed,
           concurrencyUsed: poolResult.concurrencyUsed,
           durationSeconds,
@@ -887,8 +1012,10 @@ export async function captureBrokerSummaryOnly(
         captureType: 'BROKSUM',
         dateRange: null,
         ...poolResult,
-        skippedCount: 0,
-        skippedList: [],
+        successCount: dailySuccessList.length,
+        successList: dailySuccessList,
+        skippedCount: dailySkippedList.length,
+        skippedList: dailySkippedList,
         finishedAt,
         totalDurationMs,
         durationSeconds,

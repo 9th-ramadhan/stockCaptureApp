@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   getMarketSession,
   getWitaDateString,
+  getWitaDateTimeString,
   generateTradingDates,
   validateAndResolveDateRange,
 } from '../../src/utils/marketScheduleHelper.js';
@@ -62,6 +63,13 @@ describe('MarketScheduleTest (Unit)', () => {
       // 2026-11-30 18:30 UTC = 2026-12-01 02:30 WITA
       const utcNight = new Date('2026-11-30T18:30:00Z');
       assert.strictEqual(getWitaDateString(utcNight), '2026-12-01');
+    });
+
+    it('getWitaDateTimeString harus mengembalikan timestamp WITA YYYY-MM-DD HH:mm:ss termasuk tengah malam 00:xx', () => {
+      // 2026-12-02 06:37:43 UTC = 2026-12-02 14:37:43 WITA
+      assert.strictEqual(getWitaDateTimeString(new Date('2026-12-02T06:37:43Z')), '2026-12-02 14:37:43');
+      // 2026-12-01 16:00:05 UTC = 2026-12-02 00:00:05 WITA (bukan 24:00:05)
+      assert.strictEqual(getWitaDateTimeString(new Date('2026-12-01T16:00:05Z')), '2026-12-02 00:00:05');
     });
 
     it('generateTradingDates harus melewati hari Sabtu dan Minggu', () => {

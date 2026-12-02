@@ -93,6 +93,37 @@ export function getWitaDateString(date = new Date()) {
 }
 
 /**
+ * Mengembalikan string tanggal & waktu lokal zona waktu WITA (Asia/Makassar)
+ * dalam format MySQL DATETIME `YYYY-MM-DD HH:mm:ss`.
+ *
+ * @param {Date} [date=new Date()]
+ * @returns {string}
+ */
+export function getWitaDateTimeString(date = new Date()) {
+  const d = date instanceof Date && !isNaN(date.getTime()) ? date : new Date();
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Makassar',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(d);
+
+  const getPart = (type) => parts.find((p) => p.type === type)?.value || '';
+  const year = getPart('year');
+  const month = getPart('month');
+  const day = getPart('day');
+  const rawHour = getPart('hour');
+  const hour = rawHour === '24' ? '00' : rawHour;
+  const minute = getPart('minute');
+  const second = getPart('second');
+  return `${year}-${month}-${day} ${hour}:${minute}:${second}`;
+}
+
+/**
  * Menghasilkan array tanggal hari kerja bursa (Senin-Jumat, format YYYY-MM-DD)
  * dari startDate hingga endDate inklusif, otomatis melewati Sabtu dan Minggu.
  *

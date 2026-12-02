@@ -40,6 +40,7 @@ describe('OrderbookStagingModelTest (Unit & MySQL Integration)', () => {
     assert.strictEqual(res.success, true);
     assert.strictEqual(res.stockCode, 'BBCA');
     assert.strictEqual(res.tradeDate, '2026-12-01');
+    assert.strictEqual(res.capturedAt, '2026-12-01 02:30:00');
     assert.strictEqual(res.insertedRows, 2);
     assert.strictEqual(queries.length, 1);
     assert.match(queries[0].sql, /INSERT INTO stg_orderbook_entries/i);

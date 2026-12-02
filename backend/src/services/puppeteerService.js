@@ -27,6 +27,7 @@ export {
 export {
   getMarketSession,
   getWitaDateString,
+  getWitaDateTimeString,
   generateTradingDates,
   validateAndResolveDateRange,
 } from '../utils/marketScheduleHelper.js';

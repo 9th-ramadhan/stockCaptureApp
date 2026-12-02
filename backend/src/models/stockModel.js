@@ -1,6 +1,6 @@
 import { performance } from 'perf_hooks';
 import pool from '../config/db.js';
-import { getMarketSession, getWitaDateString } from '../utils/marketScheduleHelper.js';
+import { getMarketSession, getWitaDateString, getWitaDateTimeString } from '../utils/marketScheduleHelper.js';
 import { isValidSqlDate } from '../utils/formatters.js';
 
 // Re-export untuk menjaga kompatibilitas penuh ke belakang (Zero Breaking Change)
@@ -43,12 +43,12 @@ export async function saveStockCapture({
   const code = stockCode.toUpperCase().trim();
   const connection = await pool.getConnection();
 
-  // Tentukan format waktu capture MySQL (YYYY-MM-DD HH:mm:ss)
+  // Tentukan format waktu capture MySQL dalam zona waktu WITA (YYYY-MM-DD HH:mm:ss)
   const now = capturedAt ? new Date(capturedAt) : new Date();
-  const formattedCapturedAt = now.toISOString().slice(0, 19).replace('T', ' ');
+  const formattedCapturedAt = getWitaDateTimeString(now);
 
   // Tentukan trade date default jika tidak ada atau tidak valid (YYYY-MM-DD)
-  const fallbackTradeDate = formattedCapturedAt.slice(0, 10);
+  const fallbackTradeDate = getWitaDateString(now);
   const effectiveTradeDate = isValidSqlDate(tradeDate) ? tradeDate.trim() : fallbackTradeDate;
 
   // Tentukan capture_type jika tidak dispesifikasikan secara eksplisit
@@ -337,7 +337,7 @@ export async function saveOrderbookToStaging(
 ) {
   const code = String(stockCode || '').toUpperCase().trim();
   const now = capturedAt ? new Date(capturedAt) : new Date();
-  const formattedCapturedAt = now.toISOString().slice(0, 19).replace('T', ' ');
+  const formattedCapturedAt = getWitaDateTimeString(now);
   const effectiveTradeDate = isValidSqlDate(tradeDate) ? tradeDate.trim() : getWitaDateString(now);
 
   const validMarketSessions = ['SESSION_1', 'SESSION_2', 'POST_CLOSING', 'AFTER_HOURS'];
