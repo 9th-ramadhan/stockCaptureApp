@@ -8,6 +8,8 @@
     "dev": "node --watch src/server.js",
     "login": "node src/scripts/saveLoginSession.js",
     "db:migrate": "node database/migrate.js",
+    "db:backup": "node database/backup.js",
+    "db:fresh": "node database/fresh.js",
     "stream:orderbook": "node src/scripts/runOrderbookStream.js",
     "capture:orderbook": "node src/scripts/runOrderbookSnapshot.js",
     "capture:broksum": "node src/scripts/runDailyBroksum.js",

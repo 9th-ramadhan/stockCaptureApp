@@ -111,6 +111,8 @@ backend/
 ├── database/
 │   ├── 02_alter_realtime_support.sql    # Migrasi incremental (market_session & index)
 │   ├── 03_staging_and_summary.sql       # Migrasi tabel staging Orderbook & ringkasan sesi
+│   ├── backup.js                        # Backup SQL dump via mysqldump (`npm run db:backup`)
+│   ├── fresh.js                         # Backup SQL + DROP + migrate ulang (`npm run db:fresh`)
 │   ├── migrate.js                       # Runner migrasi otomatis
 │   └── schema.sql                       # Skema dasar DDL lengkap
 ├── logs/
@@ -186,9 +188,17 @@ cp .env.example .env
 # 4. Jalankan migrasi database
 npm run db:migrate
 
+# (Opsional) Backup SQL dump & reset database bersih seperti migrate:fresh (untuk demo)
+npm run db:backup        # Simpan SQL dump ke database/backups/
+npm run db:fresh         # Otomatis backup SQL dump dulu, lalu DROP & migrate ulang
+
 # 5. Jalankan server pengembangan
 npm run dev
 ```
+
+> [!TIP]
+> File backup SQL disimpan di `backend/database/backups/` (diabaikan oleh Git). Untuk memulihkan hasil backup:
+> `mysql -h localhost -u root stock_capture_db < "database/backups/<nama_file>.sql"`
 
 ---
 
