@@ -15,6 +15,7 @@ import {
 } from './browserService.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
+import { decodeStockbitBinaryFrame, mergeBidOfferLevels } from '../utils/stockbitProtoDecoder.js';
 
 /**
  * EventEmitter real-time untuk mendorong pembaruan Orderbook dan flush ke SSE klien
@@ -271,95 +272,137 @@ export function handleWebSocketFrame(symbol, payloadData, meta = {}) {
     );
   }
 
-  if (frameType === 'BINARY_BASE64') {
-    return;
-  }
-
-  // Stockbit sering menggunakan JSON string atau Socket.io packet (misal: '42["orderbook", {...}]')
-  let parsedPayload = null;
-  try {
-    if (frameType === 'SOCKET_IO') {
-      const jsonStr = payloadData.slice(2);
-      const arr = JSON.parse(jsonStr);
-      if (Array.isArray(arr) && arr.length >= 2) {
-        parsedPayload = arr[1];
-      }
-    } else if (frameType === 'JSON') {
-      parsedPayload = JSON.parse(payloadData);
-    }
-  } catch {
-    // Format frame non-JSON diabaikan secara elegan (DOM observer aktif)
-    return;
-  }
-
-  if (!parsedPayload) return;
-
-  // Analisis apakah payload memuat data Orderbook / Price Tick
-  const obData = parsedPayload.data || parsedPayload.orderbook || parsedPayload;
-  const existing = streamingState.latestOrderbookMap.get(symbol);
-  if (!existing) return;
-
+  let targetSymbol = symbol;
+  let existing = streamingState.latestOrderbookMap.get(symbol);
   let hasUpdate = false;
 
-  if (obData.last_price || obData.last || obData.close) {
-    const p = Number(obData.last_price || obData.last || obData.close);
-    if (!isNaN(p) && p > 0) {
-      existing.lastPrice = Math.round(p);
-      hasUpdate = true;
+  const shouldTryBinary =
+    frameType === 'BINARY_BASE64' ||
+    (opcode === null && frameType === 'TEXT_OTHER' && /^[A-Za-z0-9+/=]{12,}$/.test(payloadData));
+
+  if (shouldTryBinary) {
+    const decoded = decodeStockbitBinaryFrame(payloadData);
+    if (!decoded) return;
+
+    if (decoded.symbol && decoded.symbol !== symbol) {
+      if (streamingState.latestOrderbookMap.has(decoded.symbol)) {
+        targetSymbol = decoded.symbol;
+        existing = streamingState.latestOrderbookMap.get(targetSymbol);
+      } else {
+        return;
+      }
+    }
+    if (!existing) return;
+
+    if (decoded.type === 'ORDERBOOK') {
+      if (decoded.side === 'BID') {
+        existing.latestBids = decoded.levels;
+      } else if (decoded.side === 'OFFER') {
+        existing.latestOffers = decoded.levels;
+      }
+      const merged = mergeBidOfferLevels(existing.latestBids, existing.latestOffers, 10);
+      if (merged.length > 0) {
+        existing.orderbookList = merged;
+        hasUpdate = true;
+      }
+    } else if (decoded.type === 'PRICE_TICK') {
+      if (decoded.lastPrice > 0) {
+        existing.lastPrice = Math.round(decoded.lastPrice);
+        hasUpdate = true;
+      }
+      if (decoded.priceChangePct !== null && decoded.priceChangePct !== undefined && !Number.isNaN(decoded.priceChangePct)) {
+        existing.priceChangePct = decoded.priceChangePct;
+        hasUpdate = true;
+      }
+    }
+  } else {
+    // Stockbit juga dapat menggunakan JSON string atau Socket.io packet (misal: '42["orderbook", {...}]')
+    let parsedPayload = null;
+    try {
+      if (frameType === 'SOCKET_IO') {
+        const jsonStr = payloadData.slice(2);
+        const arr = JSON.parse(jsonStr);
+        if (Array.isArray(arr) && arr.length >= 2) {
+          parsedPayload = arr[1];
+        }
+      } else if (frameType === 'JSON') {
+        parsedPayload = JSON.parse(payloadData);
+      }
+    } catch {
+      // Format frame non-JSON diabaikan secara elegan (DOM observer aktif)
+      return;
+    }
+
+    if (!parsedPayload) return;
+
+    // Analisis apakah payload memuat data Orderbook / Price Tick
+    const obData = parsedPayload.data || parsedPayload.orderbook || parsedPayload;
+    if (!existing) return;
+
+    if (obData.last_price || obData.last || obData.close) {
+      const p = Number(obData.last_price || obData.last || obData.close);
+      if (!isNaN(p) && p > 0) {
+        existing.lastPrice = Math.round(p);
+        hasUpdate = true;
+      }
+    }
+
+    if (obData.change_pct || obData.price_change_pct) {
+      const pct = parseFloat(obData.change_pct || obData.price_change_pct);
+      if (!isNaN(pct)) {
+        existing.priceChangePct = pct;
+        hasUpdate = true;
+      }
+    }
+
+    // Jika payload menyediakan array bid/offer langsung
+    if (Array.isArray(obData.bids) || Array.isArray(obData.offers)) {
+      const bids = obData.bids || [];
+      const offers = obData.offers || [];
+      const maxLen = Math.max(bids.length, offers.length);
+      const updatedList = [];
+
+      for (let i = 0; i < maxLen; i++) {
+        const b = bids[i] || {};
+        const o = offers[i] || {};
+        updatedList.push({
+          level_order: i + 1,
+          bidFreq: Number(b.freq || b.frequency || 0),
+          bidLot: Number(b.lot || b.volume || 0),
+          bidPrice: Number(b.price || 0) || null,
+          offerPrice: Number(o.price || 0) || null,
+          offerLot: Number(o.lot || o.volume || 0),
+          offerFreq: Number(o.freq || o.frequency || 0),
+        });
+      }
+
+      if (updatedList.length > 0) {
+        existing.orderbookList = updatedList;
+        hasUpdate = true;
+      }
+    }
+
+    if (!hasUpdate && isDebug && obData && typeof obData === 'object' && logCounter.unknownJson < 5) {
+      logCounter.unknownJson += 1;
+      console.log(
+        `🔍 [CDP WS ${symbol}] JSON tidak dikenali (#${logCounter.unknownJson}) keys=[${Object.keys(obData).slice(0, 10).join(', ')}]`
+      );
     }
   }
 
-  if (obData.change_pct || obData.price_change_pct) {
-    const pct = parseFloat(obData.change_pct || obData.price_change_pct);
-    if (!isNaN(pct)) {
-      existing.priceChangePct = pct;
-      hasUpdate = true;
-    }
-  }
-
-  // Jika payload menyediakan array bid/offer langsung
-  if (Array.isArray(obData.bids) || Array.isArray(obData.offers)) {
-    const bids = obData.bids || [];
-    const offers = obData.offers || [];
-    const maxLen = Math.max(bids.length, offers.length);
-    const updatedList = [];
-
-    for (let i = 0; i < maxLen; i++) {
-      const b = bids[i] || {};
-      const o = offers[i] || {};
-      updatedList.push({
-        level_order: i + 1,
-        bidFreq: Number(b.freq || b.frequency || 0),
-        bidLot: Number(b.lot || b.volume || 0),
-        bidPrice: Number(b.price || 0) || null,
-        offerPrice: Number(o.price || 0) || null,
-        offerLot: Number(o.lot || o.volume || 0),
-        offerFreq: Number(o.freq || o.frequency || 0),
-      });
-    }
-
-    if (updatedList.length > 0) {
-      existing.orderbookList = updatedList;
-      hasUpdate = true;
-    }
-  }
-
-  if (hasUpdate) {
+  if (hasUpdate && existing) {
     existing.lastFingerprint = buildOrderbookFingerprint(
       existing.lastPrice,
       existing.priceChangePct,
       existing.orderbookList
     );
     existing.lastSource = 'WS';
+    existing.wsLastUpdatedAt = Date.now();
     existing.isDirty = true;
     existing.lastUpdated = new Date().toISOString();
+    domWarnStateMap.delete(targetSymbol);
     streamingState.diagnostics.wsParsedUpdates += 1;
-    emitOrderbookUpdate(symbol, existing);
-  } else if (isDebug && obData && typeof obData === 'object' && logCounter.unknownJson < 5) {
-    logCounter.unknownJson += 1;
-    console.log(
-      `🔍 [CDP WS ${symbol}] JSON tidak dikenali (#${logCounter.unknownJson}) keys=[${Object.keys(obData).slice(0, 10).join(', ')}]`
-    );
+    emitOrderbookUpdate(targetSymbol, existing);
   }
 }
 
@@ -378,14 +421,28 @@ function formatDomOrderbookRows(rawRows) {
 function recordDomWarning(symbol, warnKey, message) {
   streamingState.diagnostics.lastDomWarning = message;
   const prevWarn = domWarnStateMap.get(symbol);
-  if (prevWarn !== warnKey || process.env.DEBUG_WS === 'true') {
+  if (prevWarn !== warnKey) {
     domWarnStateMap.set(symbol, warnKey);
     console.warn(`⚠️ [DOM Sync] ${message}`);
   }
 }
 
+function isWsStreamFresh(state, maxAgeMs = 30000) {
+  return (
+    state?.lastSource === 'WS' &&
+    Array.isArray(state?.orderbookList) &&
+    state.orderbookList.length > 0 &&
+    Date.now() - (state.wsLastUpdatedAt || 0) < maxAgeMs
+  );
+}
+
 function applyDomResultToState(symbol, state, domResult, { forceDirty = false, marketSessionFn = getMarketSession } = {}) {
+  const wsFresh = isWsStreamFresh(state, 30000);
+
   if (!domResult || !Array.isArray(domResult.rawRows) || domResult.rawRows.length === 0) {
+    if (wsFresh) {
+      return { updated: false, changed: false, empty: false };
+    }
     streamingState.diagnostics.domEmptyCount += 1;
     recordDomWarning(symbol, 'EMPTY', `[${symbol}] Ekstraksi DOM Orderbook kosong (0 baris)`);
     return { updated: false, changed: false, empty: true };
@@ -401,6 +458,20 @@ function applyDomResultToState(symbol, state, domResult, { forceDirty = false, m
     if (!isNaN(pct)) {
       nextPct = pct;
     }
+  }
+
+  // Jangan timpa orderbook WebSocket yang lebih lengkap dengan hasil DOM parsial (mis. 1 baris)
+  if (wsFresh && formattedList.length < state.orderbookList.length) {
+    if ((state.lastPrice === null || state.lastPrice <= 0) && nextLastPrice > 0) {
+      state.lastPrice = nextLastPrice;
+    }
+    if ((state.priceChangePct === null || state.priceChangePct === undefined) && nextPct !== null && nextPct !== undefined) {
+      state.priceChangePct = nextPct;
+    }
+    if (forceDirty) {
+      state.isDirty = true;
+    }
+    return { updated: false, changed: false, empty: false };
   }
 
   const nextFingerprint = buildOrderbookFingerprint(nextLastPrice, nextPct, formattedList);
@@ -460,6 +531,10 @@ export async function syncLiveOrderbooksFromDom({ _deps = {} } = {}) {
       mapEntries.map(async ([symbol, state]) => {
         const page = streamingState.pages.get(symbol);
         if (!page || (typeof page.isClosed === 'function' && page.isClosed())) {
+          return;
+        }
+        // Jika WebSocket binary aktif dan segar (<15 detik), lewati polling DOM untuk efisiensi CPU
+        if (isWsStreamFresh(state, 15000)) {
           return;
         }
         checkedCount += 1;
@@ -825,6 +900,9 @@ export async function startRealtimeOrderbookStream(
             lastPrice: null,
             priceChangePct: null,
             orderbookList: [],
+            latestBids: [],
+            latestOffers: [],
+            wsLastUpdatedAt: 0,
             isDirty: false,
             lastUpdated: null,
             lastFingerprint: null,

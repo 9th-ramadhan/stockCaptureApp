@@ -31,6 +31,12 @@ export {
   validateAndResolveDateRange,
 } from '../utils/marketScheduleHelper.js';
 
+export {
+  decodeStockbitBinaryFrame,
+  parseOrderbookPipeString,
+  mergeBidOfferLevels,
+} from '../utils/stockbitProtoDecoder.js';
+
 // 2. Re-export Browser & Autentikasi / Cookies
 export {
   DEFAULT_SCRAPER_USER_AGENT,

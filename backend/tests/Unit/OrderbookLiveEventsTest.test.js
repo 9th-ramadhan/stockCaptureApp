@@ -11,6 +11,11 @@ import {
   handleWebSocketFrame,
   flushDirtyOrderbooksToDb,
 } from '../../src/services/orderbookStreamService.js';
+import {
+  decodeStockbitBinaryFrame,
+  parseOrderbookPipeString,
+  mergeBidOfferLevels,
+} from '../../src/utils/stockbitProtoDecoder.js';
 import * as puppeteerFacade from '../../src/services/puppeteerService.js';
 
 describe('OrderbookLiveEventsTest (Unit)', () => {
@@ -292,5 +297,140 @@ describe('OrderbookLiveEventsTest (Unit)', () => {
       if (prevDebug === undefined) delete process.env.DEBUG_WS;
       else process.env.DEBUG_WS = prevDebug;
     }
+  });
+
+  it('decodeStockbitBinaryFrame harus mendekode frame asli Protobuf BID, OFFER, PRICE_TICK (Field 9 & Field 12), serta mengabaikan pong', () => {
+    const offerFrame =
+      'UmwKBEJCQ0ESZCNPfEJCQ0F8T0ZGRVJ8NjE1MDsyMTU7MTMwODMwMHw2MTc1OzQ1NTsyMjUwNDAwfDYyMDA7MTkyNDsxMzY0NjEwMHw2MjI1OzQ1ODs1MjEyNDAwfDYyNTA7NzM4OzU3MTMwMDA=';
+    const bidFrame =
+      'UmgKBEJCQ0ESYCNPfEJCQ0F8QklEfDYxMjU7MzAzOzE0MjQ4MDB8NjEwMDszMzE7MjYyMDAwMHw2MDc1OzM4NDszODcxMzAwfDYwNTA7NDgzOzQwNTM0MDB8NjAyNTs2MzE7Mzk1MzQwMA==';
+    const field12PriceFrame =
+      'YmsKBEJCQ0ESGTIwMjYtMTItMDJUMTA6MzA6MDArMDc6MDAZAAAAAADtt0AhAAAAAAAGuEApAAAAAADtt0AxAAAAAAAGuEA5AAAAAICJ6UBCEgkAAAAAAMBSQBG35odFysDzP0kAAAAAAFiAQA==';
+    const field9TickFrame =
+      'SjkKBEJCUkkRAAAAAABMqEAxAAAAAABgqEBaHzIwMjYtMTItMDJUMTA6MzE6MDkuNDEyMzMrMDc6MDA=';
+
+    const offerDecoded = decodeStockbitBinaryFrame(offerFrame);
+    assert.strictEqual(offerDecoded.type, 'ORDERBOOK');
+    assert.strictEqual(offerDecoded.symbol, 'BBCA');
+    assert.strictEqual(offerDecoded.side, 'OFFER');
+    assert.strictEqual(offerDecoded.levels.length, 5);
+    assert.deepStrictEqual(offerDecoded.levels[0], { price: 6150, freq: 215, lot: 13083 });
+    assert.deepStrictEqual(offerDecoded.levels[1], { price: 6175, freq: 455, lot: 22504 });
+
+    const bidDecoded = decodeStockbitBinaryFrame(bidFrame);
+    assert.strictEqual(bidDecoded.type, 'ORDERBOOK');
+    assert.strictEqual(bidDecoded.symbol, 'BBCA');
+    assert.strictEqual(bidDecoded.side, 'BID');
+    assert.strictEqual(bidDecoded.levels.length, 5);
+    assert.deepStrictEqual(bidDecoded.levels[0], { price: 6125, freq: 303, lot: 14248 });
+
+    const price12 = decodeStockbitBinaryFrame(field12PriceFrame);
+    assert.deepStrictEqual(price12, {
+      type: 'PRICE_TICK',
+      symbol: 'BBCA',
+      lastPrice: 6150,
+      priceChangePct: 1.23,
+    });
+
+    const tick9 = decodeStockbitBinaryFrame(field9TickFrame);
+    assert.deepStrictEqual(tick9, {
+      type: 'PRICE_TICK',
+      symbol: 'BBRI',
+      lastPrice: 3110,
+      priceChangePct: -0.32,
+    });
+
+    assert.strictEqual(decodeStockbitBinaryFrame('EgYKBHBvbmc='), null);
+    assert.strictEqual(parseOrderbookPipeString('invalid'), null);
+    assert.strictEqual(mergeBidOfferLevels(bidDecoded.levels, offerDecoded.levels).length, 5);
+  });
+
+  it('handleWebSocketFrame harus menggabungkan frame BID + OFFER + PRICE_TICK biner dan melindungi state dari overwrite DOM parsial', async () => {
+    streamingState.isRunning = true;
+    streamingState.latestOrderbookMap.set('BBCA', {
+      symbol: 'BBCA',
+      lastPrice: null,
+      priceChangePct: null,
+      orderbookList: [],
+      latestBids: [],
+      latestOffers: [],
+      wsLastUpdatedAt: 0,
+      isDirty: false,
+      lastUpdated: null,
+      lastFingerprint: null,
+      lastSource: null,
+    });
+    streamingState.pages.set('BBCA', { isClosed: () => false });
+
+    const updates = [];
+    orderbookEvents.on('orderbook_update', (p) => updates.push(p));
+
+    const bidFrame =
+      'UmgKBEJCQ0ESYCNPfEJCQ0F8QklEfDYxMjU7MzAzOzE0MjQ4MDB8NjEwMDszMzE7MjYyMDAwMHw2MDc1OzM4NDszODcxMzAwfDYwNTA7NDgzOzQwNTM0MDB8NjAyNTs2MzE7Mzk1MzQwMA==';
+    const offerFrame =
+      'UmwKBEJCQ0ESZCNPfEJCQ0F8T0ZGRVJ8NjE1MDsyMTU7MTMwODMwMHw2MTc1OzQ1NTsyMjUwNDAwfDYyMDA7MTkyNDsxMzY0NjEwMHw2MjI1OzQ1ODs1MjEyNDAwfDYyNTA7NzM4OzU3MTMwMDA=';
+    const priceFrame =
+      'YmsKBEJCQ0ESGTIwMjYtMTItMDJUMTA6MzA6MDArMDc6MDAZAAAAAADtt0AhAAAAAAAGuEApAAAAAADtt0AxAAAAAAAGuEA5AAAAAICJ6UBCEgkAAAAAAMBSQBG35odFysDzP0kAAAAAAFiAQA==';
+
+    // 1. BID masuk
+    handleWebSocketFrame('BBCA', bidFrame, { opcode: 2 });
+    await new Promise((r) => setTimeout(r, 270));
+    // 2. OFFER & PRICE masuk -> harus merge tanpa menghapus BID
+    handleWebSocketFrame('BBCA', offerFrame, { opcode: 2 });
+    await new Promise((r) => setTimeout(r, 270));
+    handleWebSocketFrame('BBCA', priceFrame, { opcode: 2 });
+
+    const state = streamingState.latestOrderbookMap.get('BBCA');
+    assert.strictEqual(state.lastSource, 'WS');
+    assert.strictEqual(state.lastPrice, 6150);
+    assert.strictEqual(state.priceChangePct, 1.23);
+    assert.strictEqual(state.orderbookList.length, 5);
+    assert.strictEqual(state.orderbookList[0].bidPrice, 6125);
+    assert.strictEqual(state.orderbookList[0].bidLot, 14248);
+    assert.strictEqual(state.orderbookList[0].offerPrice, 6150);
+    assert.strictEqual(state.orderbookList[0].offerLot, 13083);
+    assert.strictEqual(streamingState.diagnostics.wsParsedUpdates, 3);
+    assert.ok(updates.length >= 2);
+
+    // 3. DOM Sync harus dilewati saat WS segar
+    let domCalled = 0;
+    await syncLiveOrderbooksFromDom({
+      _deps: {
+        extractOrderbookFromPageFn: async () => {
+          domCalled += 1;
+          return { lastPriceRaw: '6125', priceChangePctRaw: '0%', rawRows: [] };
+        },
+      },
+    });
+    assert.strictEqual(domCalled, 0);
+
+    // 4. Flush DB dengan DOM parsial (1 baris) atau kosong (0 baris) tidak boleh menurunkan level 5 WS
+    let savedPayload = null;
+    await flushDirtyOrderbooksToDb({
+      _deps: {
+        extractOrderbookFromPageFn: async () => ({
+          lastPriceRaw: '6125',
+          priceChangePctRaw: '+0.5%',
+          rawRows: [
+            {
+              bidFreq: '1',
+              bidLot: '10',
+              bidPrice: '6125',
+              offerPrice: '6150',
+              offerLot: '10',
+              offerFreq: '1',
+            },
+          ],
+        }),
+        saveOrderbookToStagingFn: async (payload) => {
+          savedPayload = payload;
+          return { insertedRows: payload.orderbookList.length };
+        },
+        getMarketSessionFn: () => 'SESSION_1',
+      },
+    });
+
+    assert.strictEqual(savedPayload.orderbookList.length, 5);
+    assert.strictEqual(streamingState.diagnostics.domEmptyCount, 0);
   });
 });
