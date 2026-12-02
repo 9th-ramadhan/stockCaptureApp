@@ -16,6 +16,10 @@ import {
   parseOrderbookPipeString,
   mergeBidOfferLevels,
 } from '../../src/utils/stockbitProtoDecoder.js';
+import {
+  parseOrderbookApiResponse,
+  extractOrderbookOnly,
+} from '../../src/services/orderbookScraperService.js';
 import * as puppeteerFacade from '../../src/services/puppeteerService.js';
 
 describe('OrderbookLiveEventsTest (Unit)', () => {
@@ -432,5 +436,134 @@ describe('OrderbookLiveEventsTest (Unit)', () => {
 
     assert.strictEqual(savedPayload.orderbookList.length, 5);
     assert.strictEqual(streamingState.diagnostics.domEmptyCount, 0);
+  });
+
+  it('parseOrderbookApiResponse harus mem-parsing response JSON Orderbook Stockbit (volume dalam lembar -> lot)', () => {
+    const parsed = parseOrderbookApiResponse({
+      data: {
+        lastprice: 6150,
+        percentage: 1.23,
+        bid: [
+          { price: '6125', que_num: '303', volume: '1424800' },
+          { price: '6100', que_num: '331', volume: '2620000' },
+        ],
+        offer: [
+          { price: '6150', que_num: '215', volume: '1308300' },
+        ],
+      },
+    });
+
+    assert.strictEqual(parsed.lastPrice, 6150);
+    assert.strictEqual(parsed.priceChangePct, 1.23);
+    assert.strictEqual(parsed.orderbookList.length, 2);
+    assert.deepStrictEqual(parsed.orderbookList[0], {
+      level_order: 1,
+      bidFreq: 303,
+      bidLot: 14248,
+      bidPrice: 6125,
+      offerPrice: 6150,
+      offerLot: 13083,
+      offerFreq: 215,
+    });
+    assert.strictEqual(parseOrderbookApiResponse({}), null);
+  });
+
+  it('extractOrderbookOnly harus menangkap snapshot 10 level dari CDP WebSocket Protobuf meski DOM kosong dan me-detach CDP', async () => {
+    let detached = false;
+    const wsHandlers = [];
+    const cdpClient = {
+      send: async () => {},
+      on: (ev, fn) => {
+        if (ev === 'Network.webSocketFrameReceived') wsHandlers.push(fn);
+      },
+      detach: async () => {
+        detached = true;
+      },
+    };
+
+    const bidFrame =
+      'UmgKBEJCQ0ESYCNPfEJCQ0F8QklEfDYxMjU7MzAzOzE0MjQ4MDB8NjEwMDszMzE7MjYyMDAwMHw2MDc1OzM4NDszODcxMzAwfDYwNTA7NDgzOzQwNTM0MDB8NjAyNTs2MzE7Mzk1MzQwMA==';
+    const offerFrame =
+      'UmwKBEJCQ0ESZCNPfEJCQ0F8T0ZGRVJ8NjE1MDsyMTU7MTMwODMwMHw2MTc1OzQ1NTsyMjUwNDAwfDYyMDA7MTkyNDsxMzY0NjEwMHw2MjI1OzQ1ODs1MjEyNDAwfDYyNTA7NzM4OzU3MTMwMDA=';
+    const priceFrame =
+      'YmsKBEJCQ0ESGTIwMjYtMTItMDJUMTA6MzA6MDArMDc6MDAZAAAAAADtt0AhAAAAAAAGuEApAAAAAADtt0AxAAAAAAAGuEA5AAAAAICJ6UBCEgkAAAAAAMBSQBG35odFysDzP0kAAAAAAFiAQA==';
+
+    const mockPage = {
+      url: () => 'https://stockbit.com/symbol/BBCA',
+      createCDPSession: async () => cdpClient,
+      on: () => {},
+      off: () => {},
+      goto: async () => {
+        for (const fn of wsHandlers) {
+          fn({ response: { payloadData: bidFrame, opcode: 2 } });
+          fn({ response: { payloadData: offerFrame, opcode: 2 } });
+          fn({ response: { payloadData: priceFrame, opcode: 2 } });
+        }
+      },
+      waitForSelector: async () => {},
+      evaluate: async () => ({ lastPriceRaw: '0', priceChangePctRaw: '0%', rawRows: [] }),
+    };
+
+    const res = await extractOrderbookOnly(mockPage, 'BBCA', { settleTimeoutMs: 500, pollIntervalMs: 50 });
+    assert.strictEqual(detached, true);
+    assert.strictEqual(res.lastPrice, 6150);
+    assert.strictEqual(res.priceChangePct, 1.23);
+    assert.strictEqual(res.orderbookList.length, 5);
+    assert.strictEqual(res.orderbookList[0].bidPrice, 6125);
+    assert.strictEqual(res.orderbookList[0].offerPrice, 6150);
+  });
+
+  it('extractOrderbookOnly harus menangkap snapshot dari response HTTP API orderbook saat WS sepi dan melempar error jika semua sumber kosong', async () => {
+    const responseHandlers = [];
+    const mockApiPage = {
+      url: () => 'https://stockbit.com/symbol/BBRI',
+      on: (ev, fn) => {
+        if (ev === 'response') responseHandlers.push(fn);
+      },
+      off: (ev, fn) => {
+        const idx = responseHandlers.indexOf(fn);
+        if (idx >= 0) responseHandlers.splice(idx, 1);
+      },
+      goto: async () => {
+        for (const fn of responseHandlers) {
+          await fn({
+            url: () => 'https://exodus.stockbit.com/company-price-feed/v2/orderbook/companies/BBRI',
+            status: () => 200,
+            json: async () => ({
+              data: {
+                lastprice: 3120,
+                percentage: -0.32,
+                bid: [{ price: '3110', que_num: '177', volume: '2316000' }],
+                offer: [{ price: '3120', que_num: '120', volume: '1204700' }],
+              },
+            }),
+          });
+        }
+      },
+      waitForSelector: async () => {},
+      evaluate: async () => ({ lastPriceRaw: '0', priceChangePctRaw: '0%', rawRows: [] }),
+    };
+
+    const res = await extractOrderbookOnly(mockApiPage, 'BBRI', { settleTimeoutMs: 500, pollIntervalMs: 50 });
+    assert.strictEqual(res.lastPrice, 3120);
+    assert.strictEqual(res.priceChangePct, -0.32);
+    assert.strictEqual(res.orderbookList.length, 1);
+    assert.strictEqual(res.orderbookList[0].bidLot, 23160);
+    assert.strictEqual(responseHandlers.length, 0);
+
+    // Uji guard 0 baris
+    const emptyPage = {
+      url: () => 'https://stockbit.com/symbol/ZERO',
+      on: () => {},
+      off: () => {},
+      goto: async () => {},
+      waitForSelector: async () => {},
+      evaluate: async () => ({ lastPriceRaw: '0', priceChangePctRaw: '0%', rawRows: [] }),
+    };
+
+    await assert.rejects(
+      () => extractOrderbookOnly(emptyPage, 'ZERO', { settleTimeoutMs: 80, pollIntervalMs: 30 }),
+      /0 baris dari WS, API, maupun DOM/
+    );
   });
 });

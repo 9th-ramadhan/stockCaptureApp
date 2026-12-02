@@ -81,6 +81,7 @@ export {
 // 3. Re-export Scraper Orderbook & Watchlist
 export {
   getWatchlistSymbols,
+  parseOrderbookApiResponse,
   extractOrderbookFromPage,
   extractOrderbookOnly,
   captureOrderbookSnapshotOnly,

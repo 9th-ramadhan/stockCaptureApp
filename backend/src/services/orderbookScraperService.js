@@ -3,6 +3,7 @@ import { saveStockCapture } from '../models/stockModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import { parseAbbreviatedNumber } from '../utils/formatters.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
+import { decodeStockbitBinaryFrame, mergeBidOfferLevels } from '../utils/stockbitProtoDecoder.js';
 import {
   openBrowserSession,
   setupScraperPage,
@@ -197,69 +198,284 @@ export async function extractOrderbookFromPage(page, symbol) {
 }
 
 /**
+ * Mem-parsing payload JSON response API Orderbook Stockbit (misal company-price-feed/v2/orderbook)
+ * @param {any} payload
+ * @returns {{ lastPrice: number|null, priceChangePct: number|null, orderbookList: Array<Object> } | null}
+ */
+export function parseOrderbookApiResponse(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+
+  const root = payload.data && typeof payload.data === 'object' ? payload.data : payload;
+  const rawBids = Array.isArray(root.bid) ? root.bid : Array.isArray(root.bids) ? root.bids : [];
+  const rawOffers = Array.isArray(root.offer) ? root.offer : Array.isArray(root.offers) ? root.offers : [];
+
+  const mapSide = (items) =>
+    items
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const price = Number(item.price ?? 0);
+        if (!Number.isFinite(price) || price <= 0) return null;
+        const freq = Number(item.que_num ?? item.freq ?? item.frequency ?? 0);
+        let lot = 0;
+        if (item.lot !== undefined && item.lot !== null) {
+          lot = Math.round(Number(item.lot) || 0);
+        } else if (item.volume !== undefined && item.volume !== null) {
+          lot = Math.round((Number(item.volume) || 0) / 100);
+        }
+        return {
+          price: Math.round(price),
+          freq: Number.isFinite(freq) && freq >= 0 ? Math.round(freq) : 0,
+          lot: Number.isFinite(lot) && lot >= 0 ? lot : 0,
+        };
+      })
+      .filter(Boolean)
+      .slice(0, 10);
+
+  const bids = mapSide(rawBids);
+  const offers = mapSide(rawOffers);
+  const orderbookList = mergeBidOfferLevels(bids, offers, 10);
+
+  const rawLastPrice = Number(root.lastprice ?? root.last_price ?? root.close ?? root.last ?? 0);
+  const lastPrice = Number.isFinite(rawLastPrice) && rawLastPrice > 0 ? Math.round(rawLastPrice) : null;
+
+  const rawPct = root.percentage ?? root.change_pct ?? root.price_change_pct;
+  const parsedPct = rawPct !== undefined && rawPct !== null && rawPct !== '' ? Number(rawPct) : NaN;
+  const priceChangePct = Number.isFinite(parsedPct) ? Number(parsedPct.toFixed(2)) : null;
+
+  if (orderbookList.length === 0 && lastPrice === null) {
+    return null;
+  }
+
+  return {
+    lastPrice,
+    priceChangePct,
+    orderbookList,
+  };
+}
+
+/**
  * Ekstraksi HANYA data Orderbook pada halaman emiten (melewati parsing Broker Summary)
+ * dengan 3 sumber berlapis: CDP WebSocket Protobuf, HTTP Orderbook API intercept, dan polling DOM.
  * @param {import('puppeteer').Page} page
  * @param {string} symbol - Kode saham (misal: 'BBCA')
+ * @param {Object} [options={}]
  * @returns {Promise<Object>}
  */
-export async function extractOrderbookOnly(page, symbol) {
+export async function extractOrderbookOnly(
+  page,
+  symbol,
+  { settleTimeoutMs = 6000, pollIntervalMs = 350 } = {}
+) {
   const stockCode = symbol.toUpperCase().trim();
   const url = `https://stockbit.com/symbol/${stockCode}`;
   console.log(`🔍 [Orderbook Mode] Mengunjungi emiten: ${url}`);
 
-  await page.goto(url, {
-    waitUntil: 'domcontentloaded',
-    timeout: 30000,
-  });
+  let cdpClient = null;
+  let wsBids = [];
+  let wsOffers = [];
+  let wsLastPrice = null;
+  let wsPriceChangePct = null;
+  let apiResult = null;
+  let authStatusError = null;
 
-  // Jika terdeteksi dialihkan ke form login / OTP (cookies kedaluwarsa)
-  if (isAuthFlowUrl(page.url())) {
-    await ensurePageAuthenticated(page, url);
+  const onResponse = async (res) => {
+    try {
+      const resUrl = typeof res.url === 'function' ? res.url() : '';
+      if (!resUrl.toLowerCase().includes('orderbook') || !resUrl.toUpperCase().includes(`/${stockCode}`)) {
+        return;
+      }
+
+      const status = typeof res.status === 'function' ? res.status() : 200;
+      if (status === 401 || status === 403) {
+        const err = new Error(`Sesi Stockbit kedaluwarsa (HTTP ${status}) saat mengambil Orderbook ${stockCode}`);
+        err.isAuthError = true;
+        err.statusCode = 401;
+        authStatusError = err;
+        return;
+      }
+
+      if (status === 200 && typeof res.json === 'function') {
+        const json = await res.json();
+        const parsed = parseOrderbookApiResponse(json);
+        if (parsed && (parsed.orderbookList.length > 0 || !apiResult)) {
+          apiResult = parsed;
+        }
+      }
+    } catch {
+      // Abaikan error parsing response sekunder
+    }
+  };
+
+  if (typeof page.on === 'function') {
+    page.on('response', onResponse);
   }
 
-  try {
-    await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
-  } catch {
-    const currentUrl = page.url();
-    if (isAuthFlowUrl(currentUrl)) {
-      await ensurePageAuthenticated(page, url);
-      await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
+  if (typeof page.createCDPSession === 'function') {
+    try {
+      cdpClient = await page.createCDPSession();
+      await cdpClient.send('Network.enable');
+      cdpClient.on('Network.webSocketFrameReceived', (params) => {
+        const payloadData = params?.response?.payloadData;
+        const decoded = decodeStockbitBinaryFrame(payloadData);
+        if (!decoded) return;
+        if (decoded.symbol && decoded.symbol !== stockCode) return;
+
+        if (decoded.type === 'ORDERBOOK') {
+          if (decoded.side === 'BID' && decoded.levels.length > 0) {
+            wsBids = decoded.levels;
+          } else if (decoded.side === 'OFFER' && decoded.levels.length > 0) {
+            wsOffers = decoded.levels;
+          }
+        } else if (decoded.type === 'PRICE_TICK') {
+          if (decoded.lastPrice > 0) {
+            wsLastPrice = Math.round(decoded.lastPrice);
+          }
+          if (decoded.priceChangePct !== null && decoded.priceChangePct !== undefined && !Number.isNaN(decoded.priceChangePct)) {
+            wsPriceChangePct = decoded.priceChangePct;
+          }
+        }
+      });
+    } catch {
+      cdpClient = null;
     }
   }
 
-  // Beri jeda singkat agar reaktif render selesai
-  await new Promise((r) => setTimeout(r, 1200));
+  try {
+    await page.goto(url, {
+      waitUntil: 'domcontentloaded',
+      timeout: 30000,
+    });
 
-  const domResult = await extractOrderbookFromPage(page, stockCode);
-  if (!domResult) {
-    throw new Error(`Gagal mengekstrak elemen Orderbook untuk ${stockCode}`);
+    // Jika terdeteksi dialihkan ke form login / OTP (cookies kedaluwarsa)
+    if (isAuthFlowUrl(page.url())) {
+      await ensurePageAuthenticated(page, url);
+    }
+
+    if (typeof page.waitForSelector === 'function') {
+      try {
+        await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
+      } catch {
+        const currentUrl = page.url();
+        if (isAuthFlowUrl(currentUrl)) {
+          await ensurePageAuthenticated(page, url);
+          await page.waitForSelector('main#main-container, [id="main-container"]', { timeout: 15000 });
+        }
+      }
+    }
+
+    // Polling gabungan menunggu frame WS / API / DOM terisi lengkap
+    const pollStart = Date.now();
+    let domResult = null;
+    let formattedDomRows = [];
+    let domLastPrice = null;
+    let domPriceChangePct = null;
+
+    while (Date.now() - pollStart < settleTimeoutMs) {
+      if (authStatusError) {
+        throw authStatusError;
+      }
+
+      const wsComplete = wsBids.length > 0 && wsOffers.length > 0 && (wsLastPrice !== null || apiResult?.lastPrice !== null);
+      const apiComplete = (apiResult?.orderbookList?.length || 0) > 0 && (apiResult?.lastPrice !== null || wsLastPrice !== null);
+
+      if (wsComplete || apiComplete) {
+        // Baca DOM cepat sekali jika harga belum terisi dari WS/API
+        if (wsLastPrice === null && (apiResult?.lastPrice ?? null) === null && typeof page.evaluate === 'function') {
+          domResult = await extractOrderbookFromPage(page, stockCode);
+        }
+        break;
+      }
+
+      if (typeof page.evaluate === 'function') {
+        domResult = await extractOrderbookFromPage(page, stockCode);
+        if (domResult) {
+          const parsedDomPrice = Math.round(parseAbbreviatedNumber(domResult.lastPriceRaw));
+          if (parsedDomPrice > 0) domLastPrice = parsedDomPrice;
+
+          if (domResult.priceChangePctRaw) {
+            const cleanedPct = domResult.priceChangePctRaw.replace(/[^0-9.-]/g, '');
+            const pct = parseFloat(cleanedPct);
+            if (!Number.isNaN(pct)) domPriceChangePct = pct;
+          }
+
+          if (Array.isArray(domResult.rawRows) && domResult.rawRows.length > 0) {
+            formattedDomRows = domResult.rawRows.map((row, index) => ({
+              level_order: index + 1,
+              bidFreq: Math.round(parseAbbreviatedNumber(row.bidFreq)),
+              bidLot: Math.round(parseAbbreviatedNumber(row.bidLot)),
+              bidPrice: Math.round(parseAbbreviatedNumber(row.bidPrice)),
+              offerPrice: Math.round(parseAbbreviatedNumber(row.offerPrice)),
+              offerLot: Math.round(parseAbbreviatedNumber(row.offerLot)),
+              offerFreq: Math.round(parseAbbreviatedNumber(row.offerFreq)),
+            }));
+          }
+
+          if (formattedDomRows.length >= 3 && domLastPrice !== null) {
+            break;
+          }
+        }
+      }
+
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+
+    if (authStatusError) {
+      throw authStatusError;
+    }
+
+    if (domResult && domLastPrice === null) {
+      const parsedDomPrice = Math.round(parseAbbreviatedNumber(domResult.lastPriceRaw));
+      if (parsedDomPrice > 0) domLastPrice = parsedDomPrice;
+      if (domResult.priceChangePctRaw) {
+        const cleanedPct = domResult.priceChangePctRaw.replace(/[^0-9.-]/g, '');
+        const pct = parseFloat(cleanedPct);
+        if (!Number.isNaN(pct)) domPriceChangePct = pct;
+      }
+    }
+
+    const wsOrderbook = mergeBidOfferLevels(wsBids, wsOffers, 10);
+    const apiOrderbook = apiResult?.orderbookList || [];
+
+    let formattedOrderbook = [];
+    if (wsBids.length > 0 && wsOffers.length > 0) {
+      formattedOrderbook = wsOrderbook;
+    } else if (apiOrderbook.length > 0) {
+      formattedOrderbook = apiOrderbook;
+    } else if (wsOrderbook.length > 0 && wsOrderbook.length >= formattedDomRows.length) {
+      formattedOrderbook = wsOrderbook;
+    } else {
+      formattedOrderbook = formattedDomRows;
+    }
+
+    if (formattedOrderbook.length === 0) {
+      throw new Error(`Gagal mengekstrak data Orderbook (0 baris dari WS, API, maupun DOM) untuk ${stockCode}`);
+    }
+
+    const lastPrice = wsLastPrice ?? apiResult?.lastPrice ?? domLastPrice ?? null;
+    const priceChangePct = wsPriceChangePct ?? apiResult?.priceChangePct ?? domPriceChangePct ?? 0;
+
+    return {
+      stockCode,
+      lastPrice,
+      priceChangePct: Number.isNaN(priceChangePct) ? 0 : priceChangePct,
+      capturedAt: new Date().toISOString(),
+      captureType: 'ORDERBOOK',
+      orderbookList: formattedOrderbook,
+    };
+  } finally {
+    if (cdpClient && typeof cdpClient.detach === 'function') {
+      try {
+        await cdpClient.detach();
+      } catch {
+        // Abaikan error detach
+      }
+    }
+    if (typeof page.off === 'function') {
+      page.off('response', onResponse);
+    } else if (typeof page.removeListener === 'function') {
+      page.removeListener('response', onResponse);
+    }
   }
-
-  const lastPrice = Math.round(parseAbbreviatedNumber(domResult.lastPriceRaw));
-  let priceChangePct = 0;
-  if (domResult.priceChangePctRaw) {
-    const cleanedPct = domResult.priceChangePctRaw.replace(/[^0-9.-]/g, '');
-    priceChangePct = parseFloat(cleanedPct) || 0;
-  }
-
-  const formattedOrderbook = (domResult.rawRows || []).map((row, index) => ({
-    level_order: index + 1,
-    bidFreq: Math.round(parseAbbreviatedNumber(row.bidFreq)),
-    bidLot: Math.round(parseAbbreviatedNumber(row.bidLot)),
-    bidPrice: Math.round(parseAbbreviatedNumber(row.bidPrice)),
-    offerPrice: Math.round(parseAbbreviatedNumber(row.offerPrice)),
-    offerLot: Math.round(parseAbbreviatedNumber(row.offerLot)),
-    offerFreq: Math.round(parseAbbreviatedNumber(row.offerFreq)),
-  }));
-
-  return {
-    stockCode,
-    lastPrice: lastPrice > 0 ? lastPrice : null,
-    priceChangePct: isNaN(priceChangePct) ? 0 : priceChangePct,
-    capturedAt: new Date().toISOString(),
-    captureType: 'ORDERBOOK',
-    orderbookList: formattedOrderbook,
-  };
 }
 
 /**
