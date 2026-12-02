@@ -92,10 +92,13 @@ export {
 export {
   streamingState,
   orderbookEvents,
+  buildOrderbookFingerprint,
   buildOrderbookUpdatePayload,
   emitOrderbookUpdate,
   clearEmitThrottleTimers,
+  resetStreamDiagnostics,
   getLiveOrderbookSnapshot,
+  syncLiveOrderbooksFromDom,
   handleWebSocketFrame,
   flushDirtyOrderbooksToDb,
   checkMarketClosingTime,

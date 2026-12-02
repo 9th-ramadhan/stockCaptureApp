@@ -208,7 +208,8 @@ npm run dev
 | `STREAM_INTERVAL_MS` | Number | `30000` | Interval sampling Orderbook (30 detik) |
 | `MAX_STREAM_SYMBOLS` | Number | `4` | Batas maksimal emiten stream simultan (selaras batas 4 tab paralel) |
 | `LIVE_EMIT_THROTTLE_MS` | Number | `250` | Micro-throttle push event SSE `orderbook_update` per emiten (ms) |
-| `DEBUG_WS` | Boolean | `false` | Cetak sampel frame mentah WebSocket ke konsol |
+| `LIVE_DOM_POLL_MS` | Number | `750` | Interval pembacaan cepat DOM tab Puppeteer (*Live DOM Observer*) untuk push instan ke SSE (`0` = nonaktif) |
+| `DEBUG_WS` | Boolean | `false` | Cetak sampel frame mentah WebSocket & diagnostik DOM sync ke konsol |
 | `CORS_ORIGINS` | String | `http://localhost:5173,http://127.0.0.1:5173` | Daftar origin frontend yang diizinkan oleh middleware CORS (dipisahkan koma) |
 
 ---
@@ -727,8 +728,8 @@ Register-ScheduledTask -TaskName "StockbitDailyBrokerSummary" -Action $actionBs 
    - Mode streaming (`stream:orderbook`) membuka maksimal 4 tab paralel (`MAX_STREAM_SYMBOLS=4`) dengan *staggered start* (`500–1000 ms`) untuk menghindari rate-limit/WAF Stockbit.
 2. **Efisiensi Memori & Bandwidth:**
    Saat membuka tab emiten untuk snapshot maupun streaming, resource berat seperti gambar (`image`), font (`font`), dan media otomatis diblokir via `setRequestInterception(true)`.
-3. **Kombinasi CDP Frame + DOM Observer:**
-   Stockbit memancarkan data harga dan tick transaksi via WebSocket. Parser mendengarkan event frame dan memperbarui state di memori. Jika terjadi perubahan tick atau perbedaan DOM pada antrean level 1–10, flag `isDirty` diaktifkan.
+3. **Kombinasi CDP Frame + Live DOM Observer (`750 ms`):**
+   Stockbit memancarkan data harga dan antrean via WebSocket (yang kerap berupa frame binary/Protobuf). Selain parser frame WS, engine menjalankan **Live DOM Sync** ringan setiap `750 ms` (`LIVE_DOM_POLL_MS`) dengan *fingerprint diffing* agar perubahan harga/antrean level 1–10 di DOM langsung memicu event `orderbook_update` ke SSE tanpa menunggu siklus flush DB 30 detik. Statistik diagnostik (`wsFramesTotal`, `wsBinaryFrames`, `wsParsedUpdates`, `domUpdatesEmitted`, `domEmptyCount`, `domErrorCount`) tersedia di `GET /api/stream/orderbook/status` serta dapat diinspeksi di konsol via `DEBUG_WS=true`.
 4. **Live UI Push via EventEmitter & SSE (`250 ms` Micro-Throttle):**
    Agar tampilan Orderbook di frontend tampil seketika dengan latensi minimal tanpa *polling* berat dan tanpa menunggu flush DB 30 detik, setiap pembaruan `latestOrderbookMap` memicu `orderbookEvents` (*leading + trailing micro-throttle* `250 ms` per emiten) yang langsung diteruskan ke klien via `GET /api/stream/orderbook/live`.
 5. **Penyimpanan Berkala (Throttling 30 Detik) & ETL Staging:**

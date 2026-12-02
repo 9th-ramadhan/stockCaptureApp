@@ -11,7 +11,9 @@ const INITIAL_STREAM_STATUS = {
   lastFlushDurationMs: null,
   flushCount: 0,
   intervalSeconds: 30,
+  domPollMs: 750,
   totalSessionsSaved: 0,
+  diagnostics: null,
 };
 
 /**
@@ -120,11 +122,32 @@ export function useOrderbookStream() {
           [payload.symbol]: payload,
         }));
 
-        if (payload.marketSession) {
-          setStreamStatus((prev) => ({
-            ...prev,
-            marketSession: payload.marketSession,
-          }));
+        if (payload.marketSession || payload.source === 'DOM' || payload.source === 'WS') {
+          setStreamStatus((prev) => {
+            const prevDiag = prev.diagnostics || {
+              wsFramesTotal: 0,
+              wsBinaryFrames: 0,
+              wsJsonFrames: 0,
+              wsParsedUpdates: 0,
+              domSyncTicks: 0,
+              domUpdatesEmitted: 0,
+              domEmptyCount: 0,
+              domErrorCount: 0,
+              lastDomWarning: null,
+            };
+            const nextDiag =
+              payload.source === 'DOM'
+                ? { ...prevDiag, domUpdatesEmitted: (prevDiag.domUpdatesEmitted || 0) + 1, lastDomWarning: null }
+                : payload.source === 'WS'
+                  ? { ...prevDiag, wsParsedUpdates: (prevDiag.wsParsedUpdates || 0) + 1 }
+                  : prevDiag;
+
+            return {
+              ...prev,
+              marketSession: payload.marketSession ?? prev.marketSession,
+              diagnostics: nextDiag,
+            };
+          });
         }
 
         if (payload.capturedAt) {
@@ -147,6 +170,7 @@ export function useOrderbookStream() {
           lastFlushDurationMs: payload.flushDurationMs ?? prev.lastFlushDurationMs,
           totalSessionsSaved: payload.totalSessionsSaved ?? prev.totalSessionsSaved,
           marketSession: payload.marketSession ?? prev.marketSession,
+          diagnostics: payload.diagnostics ?? prev.diagnostics,
         }));
       } catch {
         // Abaikan error parsing flush_complete

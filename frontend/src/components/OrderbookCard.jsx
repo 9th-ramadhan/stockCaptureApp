@@ -53,6 +53,11 @@ function OrderbookCard({ data, flash }) {
         <div className="ob-symbol-group">
           <span className="ob-symbol">{symbol}</span>
           {data?.marketSession && <span className="badge badge-muted">{data.marketSession}</span>}
+          {data?.source && (
+            <span className="badge badge-muted" title={`Sumber update terakhir: ${data.source}`}>
+              {data.source}
+            </span>
+          )}
         </div>
         <div className="ob-price-group">
           <span className={`ob-price mono ${pctClass}`}>{formatInt(lastPrice)}</span>

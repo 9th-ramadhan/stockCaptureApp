@@ -187,7 +187,29 @@ export default function LiveOrderbookTab({
                 : 'Belum ada'}
             </span>
           </div>
+
+          {(streamStatus.isRunning || streamStatus.diagnostics) && (
+            <div
+              className="status-item"
+              title={`WS Total: ${streamStatus.diagnostics?.wsFramesTotal ?? 0} | Binary: ${streamStatus.diagnostics?.wsBinaryFrames ?? 0} | DOM Empty: ${streamStatus.diagnostics?.domEmptyCount ?? 0} | DOM Err: ${streamStatus.diagnostics?.domErrorCount ?? 0}`}
+            >
+              <span className="status-key">Update:</span>
+              <span className="status-val mono">
+                DOM {streamStatus.diagnostics?.domUpdatesEmitted ?? 0} · WS{' '}
+                {streamStatus.diagnostics?.wsParsedUpdates ?? 0}
+              </span>
+            </div>
+          )}
         </div>
+
+        {streamStatus.isRunning &&
+          streamStatus.diagnostics?.lastDomWarning &&
+          (streamStatus.diagnostics?.domUpdatesEmitted || 0) === 0 &&
+          (streamStatus.diagnostics?.wsParsedUpdates || 0) === 0 && (
+            <div className="field-hint warn" style={{ marginTop: '8px' }}>
+              Diagnostik: {streamStatus.diagnostics.lastDomWarning}
+            </div>
+          )}
       </section>
 
       <ErrorBanner error={error} onDismiss={() => setError(null)} />

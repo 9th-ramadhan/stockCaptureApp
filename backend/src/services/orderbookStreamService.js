@@ -23,7 +23,10 @@ export const orderbookEvents = new EventEmitter();
 orderbookEvents.setMaxListeners(50);
 
 const DEFAULT_LIVE_EMIT_THROTTLE_MS = 250;
+const DEFAULT_LIVE_DOM_POLL_MS = 750;
 const emitThrottleMap = new Map(); // symbol -> { lastEmittedAt, timer, pendingPayload }
+const wsLogCountMap = new Map(); // symbol -> { total, unknownJson }
+const domWarnStateMap = new Map(); // symbol -> string (last warning key)
 
 function resolveLiveEmitThrottleMs(overrideThrottleMs) {
   if (overrideThrottleMs !== undefined && overrideThrottleMs !== null) {
@@ -37,6 +40,57 @@ function resolveLiveEmitThrottleMs(overrideThrottleMs) {
     }
   }
   return DEFAULT_LIVE_EMIT_THROTTLE_MS;
+}
+
+function resolveLiveDomPollMs(overridePollMs) {
+  if (overridePollMs !== undefined && overridePollMs !== null) {
+    const num = Number(overridePollMs);
+    if (num === 0) return 0;
+    if (!Number.isNaN(num) && num > 0) return Math.max(250, num);
+  }
+  const envVal = process.env.LIVE_DOM_POLL_MS;
+  if (envVal !== undefined && envVal !== '') {
+    const parsed = Number(envVal);
+    if (parsed === 0) return 0;
+    if (!Number.isNaN(parsed) && parsed > 0) {
+      return Math.max(250, parsed);
+    }
+  }
+  return DEFAULT_LIVE_DOM_POLL_MS;
+}
+
+export function createInitialDiagnostics() {
+  return {
+    wsFramesTotal: 0,
+    wsBinaryFrames: 0,
+    wsJsonFrames: 0,
+    wsParsedUpdates: 0,
+    domSyncTicks: 0,
+    domUpdatesEmitted: 0,
+    domEmptyCount: 0,
+    domErrorCount: 0,
+    lastDomWarning: null,
+    lastWsSample: null,
+  };
+}
+
+export function resetStreamDiagnostics() {
+  streamingState.diagnostics = createInitialDiagnostics();
+  wsLogCountMap.clear();
+  domWarnStateMap.clear();
+}
+
+/**
+ * Membangun fingerprint deterministik untuk mendeteksi perubahan Orderbook level 1-10
+ */
+export function buildOrderbookFingerprint(lastPrice, priceChangePct, orderbookList = []) {
+  const rowsStr = (Array.isArray(orderbookList) ? orderbookList.slice(0, 10) : [])
+    .map(
+      (r) =>
+        `${r.bidFreq ?? 0}:${r.bidLot ?? 0}:${r.bidPrice ?? 0}|${r.offerPrice ?? 0}:${r.offerLot ?? 0}:${r.offerFreq ?? 0}`
+    )
+    .join(';');
+  return `${lastPrice ?? ''}|${priceChangePct ?? ''}|${rowsStr}`;
 }
 
 /**
@@ -53,6 +107,7 @@ export function buildOrderbookUpdatePayload(symbol, state, { marketSessionFn = g
     marketSession: marketSessionFn(),
     orderbook: Array.isArray(state?.orderbookList) ? state.orderbookList.slice(0, 10) : [],
     capturedAt: state?.lastUpdated || new Date().toISOString(),
+    source: state?.lastSource || null,
   };
 }
 
@@ -132,6 +187,7 @@ export function getLiveOrderbookSnapshot({ marketSessionFn = getMarketSession } 
       marketSession: marketSessionFn(),
       orderbook: Array.isArray(state.orderbookList) ? state.orderbookList.slice(0, 10) : [],
       capturedAt: state.lastUpdated || null,
+      source: state.lastSource || null,
     })),
     sentAt: new Date().toISOString(),
   };
@@ -143,16 +199,19 @@ export function getLiveOrderbookSnapshot({ marketSessionFn = getMarketSession } 
 export const streamingState = {
   isRunning: false,
   isFlushing: false,
+  isSyncingDom: false,
   flushCount: 0,
   browser: null,
   isConnectedBrowser: false,
   pages: new Map(), // symbol -> page
   cdpClients: new Map(), // symbol -> client
-  latestOrderbookMap: new Map(), // symbol -> { symbol, lastPrice, priceChangePct, orderbookList, isDirty, lastUpdated }
+  latestOrderbookMap: new Map(), // symbol -> { symbol, lastPrice, priceChangePct, orderbookList, isDirty, lastUpdated, lastFingerprint, lastSource }
   intervalTimer: null,
+  domSyncTimer: null,
   marketCheckTimer: null,
   monitoredSymbols: [],
   intervalMs: 30000,
+  domPollMs: DEFAULT_LIVE_DOM_POLL_MS,
   maxConcurrentTabs: getMaxStreamSymbols(),
   startTime: null,
   lastFlushTime: null,
@@ -161,36 +220,75 @@ export const streamingState = {
   lastFlushDurationMs: null,
   lastFlushDurationSeconds: null,
   totalSessionsSaved: 0,
+  diagnostics: createInitialDiagnostics(),
 };
 
 /**
- * Parsing adaptif frame WebSocket yang diterima dari Stockbit
+ * Parsing adaptif & diagnostik frame WebSocket yang diterima dari Stockbit
  * @param {string} symbol
  * @param {string} payloadData
+ * @param {Object} [meta={}]
  */
-export function handleWebSocketFrame(symbol, payloadData) {
+export function handleWebSocketFrame(symbol, payloadData, meta = {}) {
   if (!payloadData || typeof payloadData !== 'string') return;
 
   const isDebug = process.env.DEBUG_WS === 'true';
-  if (isDebug) {
+  const opcode = meta?.opcode ?? null;
+
+  let frameType = 'TEXT_OTHER';
+  if (opcode === 2) {
+    frameType = 'BINARY_BASE64';
+    streamingState.diagnostics.wsBinaryFrames += 1;
+  } else if (payloadData.startsWith('42[')) {
+    frameType = 'SOCKET_IO';
+    streamingState.diagnostics.wsJsonFrames += 1;
+  } else if (payloadData.startsWith('{') || payloadData.startsWith('[')) {
+    frameType = 'JSON';
+    streamingState.diagnostics.wsJsonFrames += 1;
+  }
+
+  streamingState.diagnostics.wsFramesTotal += 1;
+  streamingState.diagnostics.lastWsSample = {
+    symbol,
+    frameType,
+    opcode,
+    length: payloadData.length,
+    preview: payloadData.slice(0, 80),
+    at: new Date().toISOString(),
+  };
+
+  let logCounter = wsLogCountMap.get(symbol);
+  if (!logCounter) {
+    logCounter = { total: 0, unknownJson: 0 };
+    wsLogCountMap.set(symbol, logCounter);
+  }
+  logCounter.total += 1;
+
+  if (isDebug && (logCounter.total <= 10 || logCounter.total % 50 === 0)) {
     const preview = payloadData.length > 150 ? payloadData.slice(0, 150) + '...' : payloadData;
-    console.log(`📡 [CDP WS ${symbol}] Frame: ${preview}`);
+    console.log(
+      `📡 [CDP WS ${symbol}] [${frameType} opcode=${opcode ?? '?'} len=${payloadData.length}] ${preview}`
+    );
+  }
+
+  if (frameType === 'BINARY_BASE64') {
+    return;
   }
 
   // Stockbit sering menggunakan JSON string atau Socket.io packet (misal: '42["orderbook", {...}]')
   let parsedPayload = null;
   try {
-    if (payloadData.startsWith('42[')) {
+    if (frameType === 'SOCKET_IO') {
       const jsonStr = payloadData.slice(2);
       const arr = JSON.parse(jsonStr);
       if (Array.isArray(arr) && arr.length >= 2) {
         parsedPayload = arr[1];
       }
-    } else if (payloadData.startsWith('{') || payloadData.startsWith('[')) {
+    } else if (frameType === 'JSON') {
       parsedPayload = JSON.parse(payloadData);
     }
   } catch {
-    // Format frame non-JSON diabaikan secara elegan (fallback DOM aktif)
+    // Format frame non-JSON diabaikan secara elegan (DOM observer aktif)
     return;
   }
 
@@ -247,9 +345,148 @@ export function handleWebSocketFrame(symbol, payloadData) {
   }
 
   if (hasUpdate) {
+    existing.lastFingerprint = buildOrderbookFingerprint(
+      existing.lastPrice,
+      existing.priceChangePct,
+      existing.orderbookList
+    );
+    existing.lastSource = 'WS';
     existing.isDirty = true;
     existing.lastUpdated = new Date().toISOString();
+    streamingState.diagnostics.wsParsedUpdates += 1;
     emitOrderbookUpdate(symbol, existing);
+  } else if (isDebug && obData && typeof obData === 'object' && logCounter.unknownJson < 5) {
+    logCounter.unknownJson += 1;
+    console.log(
+      `🔍 [CDP WS ${symbol}] JSON tidak dikenali (#${logCounter.unknownJson}) keys=[${Object.keys(obData).slice(0, 10).join(', ')}]`
+    );
+  }
+}
+
+function formatDomOrderbookRows(rawRows) {
+  return rawRows.map((r, idx) => ({
+    level_order: idx + 1,
+    bidFreq: Math.round(parseAbbreviatedNumber(r.bidFreq)),
+    bidLot: Math.round(parseAbbreviatedNumber(r.bidLot)),
+    bidPrice: Math.round(parseAbbreviatedNumber(r.bidPrice)),
+    offerPrice: Math.round(parseAbbreviatedNumber(r.offerPrice)),
+    offerLot: Math.round(parseAbbreviatedNumber(r.offerLot)),
+    offerFreq: Math.round(parseAbbreviatedNumber(r.offerFreq)),
+  }));
+}
+
+function recordDomWarning(symbol, warnKey, message) {
+  streamingState.diagnostics.lastDomWarning = message;
+  const prevWarn = domWarnStateMap.get(symbol);
+  if (prevWarn !== warnKey || process.env.DEBUG_WS === 'true') {
+    domWarnStateMap.set(symbol, warnKey);
+    console.warn(`⚠️ [DOM Sync] ${message}`);
+  }
+}
+
+function applyDomResultToState(symbol, state, domResult, { forceDirty = false, marketSessionFn = getMarketSession } = {}) {
+  if (!domResult || !Array.isArray(domResult.rawRows) || domResult.rawRows.length === 0) {
+    streamingState.diagnostics.domEmptyCount += 1;
+    recordDomWarning(symbol, 'EMPTY', `[${symbol}] Ekstraksi DOM Orderbook kosong (0 baris)`);
+    return { updated: false, changed: false, empty: true };
+  }
+
+  const formattedList = formatDomOrderbookRows(domResult.rawRows);
+  const domPrice = Math.round(parseAbbreviatedNumber(domResult.lastPriceRaw));
+  const nextLastPrice = domPrice > 0 ? domPrice : state.lastPrice;
+
+  let nextPct = state.priceChangePct;
+  if (domResult.priceChangePctRaw) {
+    const pct = parseFloat(domResult.priceChangePctRaw.replace(/[^0-9.-]/g, ''));
+    if (!isNaN(pct)) {
+      nextPct = pct;
+    }
+  }
+
+  const nextFingerprint = buildOrderbookFingerprint(nextLastPrice, nextPct, formattedList);
+  const changed = state.lastUpdated === null || state.lastFingerprint !== nextFingerprint;
+  domWarnStateMap.delete(symbol);
+
+  if (changed || forceDirty) {
+    state.lastPrice = nextLastPrice;
+    state.priceChangePct = nextPct;
+    state.orderbookList = formattedList;
+    state.lastFingerprint = nextFingerprint;
+    state.isDirty = true;
+    state.lastSource = 'DOM';
+  }
+
+  if (changed) {
+    state.lastUpdated = new Date().toISOString();
+    streamingState.diagnostics.domUpdatesEmitted += 1;
+    emitOrderbookUpdate(symbol, state, { marketSessionFn });
+
+    if (process.env.DEBUG_WS === 'true') {
+      console.log(`🔄 [DOM Sync ${symbol}] Update live: price=${state.lastPrice} rows=${formattedList.length}`);
+    }
+  }
+
+  return { updated: true, changed, empty: false };
+}
+
+/**
+ * Pembacaan DOM cepat (Live DOM Observer) untuk mendorong perubahan Orderbook ke SSE
+ * secara real-time tanpa menunggu siklus flush MySQL 30 detik.
+ * @param {Object} [options={}]
+ * @param {Object} [options._deps={}]
+ * @returns {Promise<Object|null>}
+ */
+export async function syncLiveOrderbooksFromDom({ _deps = {} } = {}) {
+  if (!streamingState.isRunning || streamingState.isSyncingDom || streamingState.isFlushing) {
+    return null;
+  }
+
+  const {
+    extractOrderbookFromPageFn = extractOrderbookFromPage,
+    getMarketSessionFn = getMarketSession,
+  } = _deps;
+
+  streamingState.isSyncingDom = true;
+  streamingState.diagnostics.domSyncTicks += 1;
+
+  const changedSymbols = [];
+  const emptySymbols = [];
+  const errorSymbols = [];
+  let checkedCount = 0;
+
+  try {
+    const mapEntries = Array.from(streamingState.latestOrderbookMap.entries());
+    await Promise.allSettled(
+      mapEntries.map(async ([symbol, state]) => {
+        const page = streamingState.pages.get(symbol);
+        if (!page || (typeof page.isClosed === 'function' && page.isClosed())) {
+          return;
+        }
+        checkedCount += 1;
+        try {
+          const domResult = await extractOrderbookFromPageFn(page, symbol);
+          const applied = applyDomResultToState(symbol, state, domResult, {
+            forceDirty: false,
+            marketSessionFn: getMarketSessionFn,
+          });
+          if (applied.empty) emptySymbols.push(symbol);
+          else if (applied.changed) changedSymbols.push(symbol);
+        } catch (err) {
+          errorSymbols.push(symbol);
+          streamingState.diagnostics.domErrorCount += 1;
+          recordDomWarning(symbol, 'ERROR', `[${symbol}] Error evaluasi DOM: ${err?.message || err}`);
+        }
+      })
+    );
+
+    return {
+      checkedCount,
+      changedSymbols,
+      emptySymbols,
+      errorSymbols,
+    };
+  } finally {
+    streamingState.isSyncingDom = false;
   }
 }
 
@@ -285,32 +522,13 @@ export async function flushDirtyOrderbooksToDb({ _deps = {} } = {}) {
         }
         try {
           const domResult = await extractOrderbookFromPageFn(page, symbol);
-          if (domResult && domResult.rawRows && domResult.rawRows.length > 0) {
-            const formattedList = domResult.rawRows.map((r, idx) => ({
-              level_order: idx + 1,
-              bidFreq: Math.round(parseAbbreviatedNumber(r.bidFreq)),
-              bidLot: Math.round(parseAbbreviatedNumber(r.bidLot)),
-              bidPrice: Math.round(parseAbbreviatedNumber(r.bidPrice)),
-              offerPrice: Math.round(parseAbbreviatedNumber(r.offerPrice)),
-              offerLot: Math.round(parseAbbreviatedNumber(r.offerLot)),
-              offerFreq: Math.round(parseAbbreviatedNumber(r.offerFreq)),
-            }));
-
-            const domPrice = Math.round(parseAbbreviatedNumber(domResult.lastPriceRaw));
-            if (domPrice > 0) state.lastPrice = domPrice;
-
-            if (domResult.priceChangePctRaw) {
-              const pct = parseFloat(domResult.priceChangePctRaw.replace(/[^0-9.-]/g, ''));
-              if (!isNaN(pct)) state.priceChangePct = pct;
-            }
-
-            state.orderbookList = formattedList;
-            state.isDirty = true;
-            state.lastUpdated = new Date().toISOString();
-            emitOrderbookUpdate(symbol, state, { marketSessionFn: getMarketSessionFn });
-          }
-        } catch {
-          // Abaikan error evaluasi DOM individual
+          applyDomResultToState(symbol, state, domResult, {
+            forceDirty: true,
+            marketSessionFn: getMarketSessionFn,
+          });
+        } catch (err) {
+          streamingState.diagnostics.domErrorCount += 1;
+          recordDomWarning(symbol, 'ERROR', `[${symbol}] Error evaluasi DOM saat flush: ${err?.message || err}`);
         }
       })
     );
@@ -376,6 +594,7 @@ export async function flushDirtyOrderbooksToDb({ _deps = {} } = {}) {
         lastFlushTime: streamingState.lastFlushTime,
         totalSessionsSaved: streamingState.totalSessionsSaved,
         marketSession: getMarketSessionFn(),
+        diagnostics: { ...streamingState.diagnostics },
       });
 
       console.log(
@@ -449,7 +668,7 @@ export function checkMarketClosingTime() {
  */
 export async function startRealtimeOrderbookStream(
   symbols = [],
-  { intervalMs = 30000, headless = true, maxSymbols: overrideMaxSymbols = null, _deps = {} } = {}
+  { intervalMs = 30000, domPollMs = null, headless = true, maxSymbols: overrideMaxSymbols = null, _deps = {} } = {}
 ) {
   if (streamingState.isRunning) {
     return {
@@ -461,6 +680,8 @@ export async function startRealtimeOrderbookStream(
       maxConcurrentTabs: streamingState.maxConcurrentTabs,
       startupDurationSeconds: streamingState.startupDurationSeconds,
       lastFlushDurationMs: streamingState.lastFlushDurationMs,
+      domPollMs: streamingState.domPollMs,
+      diagnostics: { ...streamingState.diagnostics },
     };
   }
 
@@ -478,11 +699,14 @@ export async function startRealtimeOrderbookStream(
 
   const maxConcurrentTabs = getMaxStreamSymbols(process.env, overrideMaxSymbols);
   const configuredIntervalMs = Number(process.env.STREAM_INTERVAL_MS) || intervalMs || 30000;
+  const configuredDomPollMs = resolveLiveDomPollMs(domPollMs);
   const startupStart = performance.now();
 
   console.log(`\n=============================================================`);
   console.log(`🚀 [Mode 2] Memulai Real-Time Orderbook Stream via CDP WebSocket (Paralel)`);
-  console.log(`   Sampling Interval: ${configuredIntervalMs / 1000} detik | Max Tab Paralel: ${maxConcurrentTabs}`);
+  console.log(
+    `   Sampling DB: ${configuredIntervalMs / 1000}s | Live DOM Sync: ${configuredDomPollMs > 0 ? `${configuredDomPollMs}ms` : 'OFF'} | Max Tab: ${maxConcurrentTabs}`
+  );
   console.log(`=============================================================`);
 
   // Luncurkan browser Chromium atau hubungkan ke Chrome aktif (CHROME_BROWSER_URL)
@@ -497,8 +721,10 @@ export async function startRealtimeOrderbookStream(
   streamingState.isConnectedBrowser = isConnected;
   streamingState.isRunning = true;
   streamingState.isFlushing = false;
+  streamingState.isSyncingDom = false;
   streamingState.flushCount = 0;
   streamingState.intervalMs = configuredIntervalMs;
+  streamingState.domPollMs = configuredDomPollMs;
   streamingState.maxConcurrentTabs = maxConcurrentTabs;
   streamingState.startTime = new Date().toISOString();
   streamingState.lastFlushTime = null;
@@ -512,6 +738,7 @@ export async function startRealtimeOrderbookStream(
   streamingState.cdpClients.clear();
   streamingState.latestOrderbookMap.clear();
   clearEmitThrottleTimers();
+  resetStreamDiagnostics();
 
   try {
     // 1. Tentukan daftar target emiten
@@ -586,7 +813,7 @@ export async function startRealtimeOrderbookStream(
           // Dengarkan streaming WebSocket frames terikat ke symbol ini
           client.on('Network.webSocketFrameReceived', (params) => {
             const payloadData = params?.response?.payloadData;
-            handleWebSocketFrame(symbol, payloadData);
+            handleWebSocketFrame(symbol, payloadData, { opcode: params?.response?.opcode });
           });
 
           streamingState.pages.set(symbol, page);
@@ -600,6 +827,8 @@ export async function startRealtimeOrderbookStream(
             orderbookList: [],
             isDirty: false,
             lastUpdated: null,
+            lastFingerprint: null,
+            lastSource: null,
           });
 
           const url = `https://stockbit.com/symbol/${symbol}`;
@@ -671,10 +900,22 @@ export async function startRealtimeOrderbookStream(
       `✅ [Stream Startup] ${activeSymbols.length} tab paralel siap & snapshot awal diproses dalam ${streamingState.startupDurationSeconds.toFixed(2)} detik`
     );
 
-    // 4. Jalankan satu timer throttling global (default 30 detik)
+    // 4. Jalankan satu timer throttling global (default 30 detik) untuk flush DB
     streamingState.intervalTimer = setInterval(() => {
       flushDirtyOrderbooksToDb({ _deps }).catch((e) => console.error('Error saat flush 30s:', e.message));
     }, streamingState.intervalMs);
+
+    // 4b. Jalankan Live DOM Observer cepat (default 750ms) untuk push instan ke SSE
+    if (configuredDomPollMs > 0) {
+      streamingState.domSyncTimer = setInterval(() => {
+        syncLiveOrderbooksFromDom({ _deps }).catch((e) =>
+          console.error('Error saat live DOM sync:', e.message)
+        );
+      }, configuredDomPollMs);
+      if (typeof streamingState.domSyncTimer.unref === 'function') {
+        streamingState.domSyncTimer.unref();
+      }
+    }
 
     // 5. Jalankan timer pengecekan jam tutup bursa setiap 1 menit
     streamingState.marketCheckTimer = setInterval(() => {
@@ -689,11 +930,13 @@ export async function startRealtimeOrderbookStream(
       monitoredSymbols: activeSymbols,
       skippedSymbols,
       intervalSeconds: streamingState.intervalMs / 1000,
+      domPollMs: streamingState.domPollMs,
       startTime: streamingState.startTime,
       maxConcurrentTabs: streamingState.maxConcurrentTabs,
       startupDurationMs: streamingState.startupDurationMs,
       startupDurationSeconds: streamingState.startupDurationSeconds,
       lastFlushDurationMs: streamingState.lastFlushDurationMs,
+      diagnostics: { ...streamingState.diagnostics },
     };
   } catch (err) {
     console.error('❌ Gagal memulai Real-Time Orderbook Stream:', err.message);
@@ -742,6 +985,10 @@ export async function stopRealtimeOrderbookStream(
     clearInterval(streamingState.intervalTimer);
     streamingState.intervalTimer = null;
   }
+  if (streamingState.domSyncTimer) {
+    clearInterval(streamingState.domSyncTimer);
+    streamingState.domSyncTimer = null;
+  }
   if (streamingState.marketCheckTimer) {
     clearInterval(streamingState.marketCheckTimer);
     streamingState.marketCheckTimer = null;
@@ -778,7 +1025,10 @@ export async function stopRealtimeOrderbookStream(
 
   streamingState.isRunning = false;
   streamingState.isFlushing = false;
+  streamingState.isSyncingDom = false;
   clearEmitThrottleTimers();
+  wsLogCountMap.clear();
+  domWarnStateMap.clear();
   orderbookEvents.emit('stream_status', getRealtimeOrderbookStatus());
   console.log('✅ Real-Time Orderbook Stream berhasil dihentikan secara bersih.');
 
@@ -809,6 +1059,7 @@ export function getRealtimeOrderbookStatus() {
     isRunning: streamingState.isRunning,
     monitoredSymbols: streamingState.monitoredSymbols,
     intervalSeconds: streamingState.intervalMs / 1000,
+    domPollMs: streamingState.domPollMs,
     startTime: streamingState.startTime,
     lastFlushTime: streamingState.lastFlushTime,
     totalSessionsSaved: streamingState.totalSessionsSaved,
@@ -820,6 +1071,7 @@ export function getRealtimeOrderbookStatus() {
     lastFlushDurationSeconds: streamingState.lastFlushDurationSeconds,
     flushCount: streamingState.flushCount,
     marketSession: getMarketSession(),
+    diagnostics: { ...streamingState.diagnostics },
   };
 }
 

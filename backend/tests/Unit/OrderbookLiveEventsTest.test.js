@@ -5,7 +5,9 @@ import {
   orderbookEvents,
   emitOrderbookUpdate,
   clearEmitThrottleTimers,
+  resetStreamDiagnostics,
   getLiveOrderbookSnapshot,
+  syncLiveOrderbooksFromDom,
   handleWebSocketFrame,
   flushDirtyOrderbooksToDb,
 } from '../../src/services/orderbookStreamService.js';
@@ -14,10 +16,16 @@ import * as puppeteerFacade from '../../src/services/puppeteerService.js';
 describe('OrderbookLiveEventsTest (Unit)', () => {
   afterEach(() => {
     clearEmitThrottleTimers();
+    resetStreamDiagnostics();
     streamingState.latestOrderbookMap.clear();
     streamingState.pages.clear();
     streamingState.isRunning = false;
     streamingState.isFlushing = false;
+    streamingState.isSyncingDom = false;
+    if (streamingState.domSyncTimer) {
+      clearInterval(streamingState.domSyncTimer);
+      streamingState.domSyncTimer = null;
+    }
     orderbookEvents.removeAllListeners();
   });
 
@@ -154,5 +162,135 @@ describe('OrderbookLiveEventsTest (Unit)', () => {
     assert.deepStrictEqual(flushes[0].savedSymbols, ['TLKM']);
     assert.strictEqual(typeof flushes[0].flushDurationMs, 'number');
     assert.ok(typeof flushes[0].lastFlushTime === 'string');
+  });
+
+  it('syncLiveOrderbooksFromDom harus memancarkan orderbook_update saat DOM berubah dan melewati emit duplikat jika fingerprint sama', async () => {
+    streamingState.isRunning = true;
+    streamingState.latestOrderbookMap.set('BMRI', {
+      symbol: 'BMRI',
+      lastPrice: null,
+      priceChangePct: null,
+      orderbookList: [],
+      isDirty: false,
+      lastUpdated: null,
+      lastFingerprint: null,
+      lastSource: null,
+    });
+    streamingState.pages.set('BMRI', { isClosed: () => false });
+
+    const updates = [];
+    orderbookEvents.on('orderbook_update', (p) => updates.push(p));
+
+    let currentPrice = '6100';
+    const extractFn = async () => ({
+      lastPriceRaw: currentPrice,
+      priceChangePctRaw: '+0.82%',
+      rawRows: [
+        {
+          bidFreq: '15',
+          bidLot: '900',
+          bidPrice: '6075',
+          offerPrice: '6100',
+          offerLot: '650',
+          offerFreq: '11',
+        },
+      ],
+    });
+
+    // Tick 1: perubahan awal harus emit
+    const res1 = await syncLiveOrderbooksFromDom({
+      _deps: { extractOrderbookFromPageFn: extractFn, getMarketSessionFn: () => 'SESSION_1' },
+    });
+    assert.deepStrictEqual(res1.changedSymbols, ['BMRI']);
+    assert.strictEqual(updates.length, 1);
+    assert.strictEqual(updates[0].lastPrice, 6100);
+    assert.strictEqual(updates[0].source, 'DOM');
+    assert.strictEqual(streamingState.diagnostics.domUpdatesEmitted, 1);
+
+    // Tick 2: data identik tidak boleh emit ulang (fingerprint sama)
+    const res2 = await syncLiveOrderbooksFromDom({
+      _deps: { extractOrderbookFromPageFn: extractFn, getMarketSessionFn: () => 'SESSION_1' },
+    });
+    assert.deepStrictEqual(res2.changedSymbols, []);
+    assert.strictEqual(updates.length, 1);
+
+    // Tick 3: harga berubah setelah throttle window -> emit ulang
+    await new Promise((resolve) => setTimeout(resolve, 270));
+    currentPrice = '6125';
+    const res3 = await syncLiveOrderbooksFromDom({
+      _deps: { extractOrderbookFromPageFn: extractFn, getMarketSessionFn: () => 'SESSION_1' },
+    });
+    assert.deepStrictEqual(res3.changedSymbols, ['BMRI']);
+    assert.strictEqual(updates.length, 2);
+    assert.strictEqual(updates[1].lastPrice, 6125);
+    assert.strictEqual(streamingState.diagnostics.domUpdatesEmitted, 2);
+  });
+
+  it('syncLiveOrderbooksFromDom harus mencatat diagnostik domEmptyCount dan domErrorCount tanpa melempar error', async () => {
+    streamingState.isRunning = true;
+    streamingState.latestOrderbookMap.set('EMPTY1', {
+      symbol: 'EMPTY1',
+      lastPrice: null,
+      priceChangePct: null,
+      orderbookList: [],
+      isDirty: false,
+      lastUpdated: null,
+      lastFingerprint: null,
+      lastSource: null,
+    });
+    streamingState.latestOrderbookMap.set('ERR1', {
+      symbol: 'ERR1',
+      lastPrice: null,
+      priceChangePct: null,
+      orderbookList: [],
+      isDirty: false,
+      lastUpdated: null,
+      lastFingerprint: null,
+      lastSource: null,
+    });
+    streamingState.pages.set('EMPTY1', { isClosed: () => false });
+    streamingState.pages.set('ERR1', { isClosed: () => false });
+
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      const res = await syncLiveOrderbooksFromDom({
+        _deps: {
+          extractOrderbookFromPageFn: async (_page, sym) => {
+            if (sym === 'ERR1') throw new Error('DOM detached');
+            return { lastPriceRaw: '0', priceChangePctRaw: '0%', rawRows: [] };
+          },
+        },
+      });
+
+      assert.deepStrictEqual(res.emptySymbols, ['EMPTY1']);
+      assert.deepStrictEqual(res.errorSymbols, ['ERR1']);
+      assert.strictEqual(streamingState.diagnostics.domEmptyCount, 1);
+      assert.strictEqual(streamingState.diagnostics.domErrorCount, 1);
+      assert.ok(typeof streamingState.diagnostics.lastDomWarning === 'string');
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it('handleWebSocketFrame harus mengklasifikasikan frame binary opcode=2 dan mencetak log diagnostik saat DEBUG_WS=true', () => {
+    const prevDebug = process.env.DEBUG_WS;
+    const origLog = console.log;
+    const logs = [];
+    process.env.DEBUG_WS = 'true';
+    console.log = (...args) => logs.push(args.join(' '));
+
+    try {
+      handleWebSocketFrame('BBCA', 'CgQIARAA', { opcode: 2 });
+      assert.strictEqual(streamingState.diagnostics.wsFramesTotal, 1);
+      assert.strictEqual(streamingState.diagnostics.wsBinaryFrames, 1);
+      assert.strictEqual(streamingState.diagnostics.lastWsSample.frameType, 'BINARY_BASE64');
+      assert.strictEqual(streamingState.diagnostics.lastWsSample.opcode, 2);
+      assert.ok(logs.some((l) => l.includes('[CDP WS BBCA]') && l.includes('BINARY_BASE64')));
+    } finally {
+      console.log = origLog;
+      if (prevDebug === undefined) delete process.env.DEBUG_WS;
+      else process.env.DEBUG_WS = prevDebug;
+    }
   });
 });
