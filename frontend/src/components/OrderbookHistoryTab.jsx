@@ -133,6 +133,15 @@ export default function OrderbookHistoryTab() {
       setSnapshotInfo(
         `Snapshot selesai: ${res.successCount ?? 0}/${res.totalProcessed ?? 0} emiten berhasil disimpan dalam ${res.durationSeconds ?? 0}s.`
       );
+      if (res?.failedCount > 0 && Array.isArray(res?.failedList) && res.failedList.length > 0) {
+        const details = res.failedList
+          .map((f) => `${f.symbol}: ${f.error || 'Gagal'}`)
+          .join(' | ');
+        setError({
+          isAuthError: false,
+          message: `Sebagian/seluruh snapshot gagal: ${details}`,
+        });
+      }
       await loadSessions();
     } catch (err) {
       setError(extractApiError(err));

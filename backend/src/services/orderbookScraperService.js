@@ -197,6 +197,15 @@ export async function extractOrderbookFromPage(page, symbol) {
   }
 }
 
+function toNumericValue(raw) {
+  if (typeof raw === 'number') return raw;
+  if (typeof raw === 'string') {
+    const cleaned = raw.replace(/[,\s]/g, '');
+    return cleaned === '' ? NaN : Number(cleaned);
+  }
+  return Number(raw);
+}
+
 /**
  * Mem-parsing payload JSON response API Orderbook Stockbit (misal company-price-feed/v2/orderbook)
  * @param {any} payload
@@ -206,21 +215,22 @@ export function parseOrderbookApiResponse(payload) {
   if (!payload || typeof payload !== 'object') return null;
 
   const root = payload.data && typeof payload.data === 'object' ? payload.data : payload;
-  const rawBids = Array.isArray(root.bid) ? root.bid : Array.isArray(root.bids) ? root.bids : [];
-  const rawOffers = Array.isArray(root.offer) ? root.offer : Array.isArray(root.offers) ? root.offers : [];
+  const book = root.orderbook && typeof root.orderbook === 'object' ? root.orderbook : root;
+  const rawBids = Array.isArray(book.bid) ? book.bid : Array.isArray(book.bids) ? book.bids : [];
+  const rawOffers = Array.isArray(book.offer) ? book.offer : Array.isArray(book.offers) ? book.offers : [];
 
   const mapSide = (items) =>
     items
       .map((item) => {
         if (!item || typeof item !== 'object') return null;
-        const price = Number(item.price ?? 0);
+        const price = toNumericValue(item.price ?? 0);
         if (!Number.isFinite(price) || price <= 0) return null;
-        const freq = Number(item.que_num ?? item.freq ?? item.frequency ?? 0);
+        const freq = toNumericValue(item.que_num ?? item.freq ?? item.frequency ?? 0);
         let lot = 0;
         if (item.lot !== undefined && item.lot !== null) {
-          lot = Math.round(Number(item.lot) || 0);
+          lot = Math.round(toNumericValue(item.lot) || 0);
         } else if (item.volume !== undefined && item.volume !== null) {
-          lot = Math.round((Number(item.volume) || 0) / 100);
+          lot = Math.round((toNumericValue(item.volume) || 0) / 100);
         }
         return {
           price: Math.round(price),
@@ -235,11 +245,11 @@ export function parseOrderbookApiResponse(payload) {
   const offers = mapSide(rawOffers);
   const orderbookList = mergeBidOfferLevels(bids, offers, 10);
 
-  const rawLastPrice = Number(root.lastprice ?? root.last_price ?? root.close ?? root.last ?? 0);
+  const rawLastPrice = toNumericValue(root.lastprice ?? root.last_price ?? root.close ?? root.last ?? book.lastprice ?? 0);
   const lastPrice = Number.isFinite(rawLastPrice) && rawLastPrice > 0 ? Math.round(rawLastPrice) : null;
 
-  const rawPct = root.percentage ?? root.change_pct ?? root.price_change_pct;
-  const parsedPct = rawPct !== undefined && rawPct !== null && rawPct !== '' ? Number(rawPct) : NaN;
+  const rawPct = root.percentage ?? root.change_pct ?? root.price_change_pct ?? book.percentage;
+  const parsedPct = rawPct !== undefined && rawPct !== null && rawPct !== '' ? toNumericValue(rawPct) : NaN;
   const priceChangePct = Number.isFinite(parsedPct) ? Number(parsedPct.toFixed(2)) : null;
 
   if (orderbookList.length === 0 && lastPrice === null) {
@@ -264,7 +274,7 @@ export function parseOrderbookApiResponse(payload) {
 export async function extractOrderbookOnly(
   page,
   symbol,
-  { settleTimeoutMs = 6000, pollIntervalMs = 350 } = {}
+  { settleTimeoutMs = 16000, pollIntervalMs = 350 } = {}
 ) {
   const stockCode = symbol.toUpperCase().trim();
   const url = `https://stockbit.com/symbol/${stockCode}`;
@@ -273,15 +283,19 @@ export async function extractOrderbookOnly(
   let cdpClient = null;
   let wsBids = [];
   let wsOffers = [];
+  let wsBothSidesAt = null;
   let wsLastPrice = null;
   let wsPriceChangePct = null;
+  let wsFramesTotal = 0;
+  let wsBinaryFrames = 0;
   let apiResult = null;
+  let apiHits = 0;
   let authStatusError = null;
 
   const onResponse = async (res) => {
     try {
       const resUrl = typeof res.url === 'function' ? res.url() : '';
-      if (!resUrl.toLowerCase().includes('orderbook') || !resUrl.toUpperCase().includes(`/${stockCode}`)) {
+      if (!resUrl.toLowerCase().includes('orderbook') || !resUrl.toUpperCase().includes(stockCode)) {
         return;
       }
 
@@ -295,6 +309,7 @@ export async function extractOrderbookOnly(
       }
 
       if (status === 200 && typeof res.json === 'function') {
+        apiHits += 1;
         const json = await res.json();
         const parsed = parseOrderbookApiResponse(json);
         if (parsed && (parsed.orderbookList.length > 0 || !apiResult)) {
@@ -315,6 +330,10 @@ export async function extractOrderbookOnly(
       cdpClient = await page.createCDPSession();
       await cdpClient.send('Network.enable');
       cdpClient.on('Network.webSocketFrameReceived', (params) => {
+        wsFramesTotal += 1;
+        if (params?.response?.opcode === 2) {
+          wsBinaryFrames += 1;
+        }
         const payloadData = params?.response?.payloadData;
         const decoded = decodeStockbitBinaryFrame(payloadData);
         if (!decoded) return;
@@ -325,6 +344,9 @@ export async function extractOrderbookOnly(
             wsBids = decoded.levels;
           } else if (decoded.side === 'OFFER' && decoded.levels.length > 0) {
             wsOffers = decoded.levels;
+          }
+          if (wsBids.length > 0 && wsOffers.length > 0 && wsBothSidesAt === null) {
+            wsBothSidesAt = Date.now();
           }
         } else if (decoded.type === 'PRICE_TICK') {
           if (decoded.lastPrice > 0) {
@@ -375,8 +397,12 @@ export async function extractOrderbookOnly(
         throw authStatusError;
       }
 
-      const wsComplete = wsBids.length > 0 && wsOffers.length > 0 && (wsLastPrice !== null || apiResult?.lastPrice !== null);
-      const apiComplete = (apiResult?.orderbookList?.length || 0) > 0 && (apiResult?.lastPrice !== null || wsLastPrice !== null);
+      const hasPrice =
+        wsLastPrice !== null || (apiResult?.lastPrice ?? null) !== null || domLastPrice !== null;
+      const wsHasBothSides = wsBids.length > 0 && wsOffers.length > 0;
+      const wsGraceElapsed = wsBothSidesAt !== null && Date.now() - wsBothSidesAt >= 1500;
+      const wsComplete = wsHasBothSides && (hasPrice || wsGraceElapsed);
+      const apiComplete = (apiResult?.orderbookList?.length || 0) > 0 && hasPrice;
 
       if (wsComplete || apiComplete) {
         // Baca DOM cepat sekali jika harga belum terisi dari WS/API
@@ -437,22 +463,33 @@ export async function extractOrderbookOnly(
     const apiOrderbook = apiResult?.orderbookList || [];
 
     let formattedOrderbook = [];
+    let dataSource = 'DOM';
     if (wsBids.length > 0 && wsOffers.length > 0) {
       formattedOrderbook = wsOrderbook;
+      dataSource = 'WS';
     } else if (apiOrderbook.length > 0) {
       formattedOrderbook = apiOrderbook;
+      dataSource = 'API';
     } else if (wsOrderbook.length > 0 && wsOrderbook.length >= formattedDomRows.length) {
       formattedOrderbook = wsOrderbook;
+      dataSource = 'WS_PARTIAL';
     } else {
       formattedOrderbook = formattedDomRows;
+      dataSource = 'DOM';
     }
 
     if (formattedOrderbook.length === 0) {
-      throw new Error(`Gagal mengekstrak data Orderbook (0 baris dari WS, API, maupun DOM) untuk ${stockCode}`);
+      throw new Error(
+        `Gagal mengekstrak data Orderbook (0 baris dari WS, API, maupun DOM) untuk ${stockCode} [WS frames=${wsFramesTotal}, binary=${wsBinaryFrames}, bids=${wsBids.length}, offers=${wsOffers.length}, API hits=${apiHits}, DOM rows=${formattedDomRows.length}]`
+      );
     }
 
     const lastPrice = wsLastPrice ?? apiResult?.lastPrice ?? domLastPrice ?? null;
     const priceChangePct = wsPriceChangePct ?? apiResult?.priceChangePct ?? domPriceChangePct ?? 0;
+
+    console.log(
+      `✅ [Orderbook Mode] ${stockCode}: ${formattedOrderbook.length} level (sumber: ${dataSource}, harga: ${lastPrice ?? '-'})`
+    );
 
     return {
       stockCode,

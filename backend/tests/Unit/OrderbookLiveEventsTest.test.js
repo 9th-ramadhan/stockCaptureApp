@@ -465,6 +465,17 @@ describe('OrderbookLiveEventsTest (Unit)', () => {
       offerLot: 13083,
       offerFreq: 215,
     });
+    const nested = parseOrderbookApiResponse({
+      data: {
+        lastprice: '6,150',
+        orderbook: {
+          bid: [{ price: '6,125', que_num: '10', volume: '50000' }],
+          offer: [],
+        },
+      },
+    });
+    assert.strictEqual(nested.lastPrice, 6150);
+    assert.strictEqual(nested.orderbookList[0].bidLot, 500);
     assert.strictEqual(parseOrderbookApiResponse({}), null);
   });
 
