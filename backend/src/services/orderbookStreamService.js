@@ -16,6 +16,13 @@ import {
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
 import { decodeStockbitBinaryFrame, mergeBidOfferLevels } from '../utils/stockbitProtoDecoder.js';
+import {
+  captureConfig,
+  isDebugWsEnabled,
+  resolveStreamIntervalMs,
+  resolveLiveEmitThrottleMs,
+  resolveLiveDomPollMs,
+} from '../config/captureConfig.js';
 
 /**
  * EventEmitter real-time untuk mendorong pembaruan Orderbook dan flush ke SSE klien
@@ -23,42 +30,9 @@ import { decodeStockbitBinaryFrame, mergeBidOfferLevels } from '../utils/stockbi
 export const orderbookEvents = new EventEmitter();
 orderbookEvents.setMaxListeners(50);
 
-const DEFAULT_LIVE_EMIT_THROTTLE_MS = 250;
-const DEFAULT_LIVE_DOM_POLL_MS = 750;
 const emitThrottleMap = new Map(); // symbol -> { lastEmittedAt, timer, pendingPayload }
 const wsLogCountMap = new Map(); // symbol -> { total, unknownJson }
 const domWarnStateMap = new Map(); // symbol -> string (last warning key)
-
-function resolveLiveEmitThrottleMs(overrideThrottleMs) {
-  if (overrideThrottleMs !== undefined && overrideThrottleMs !== null) {
-    return Math.max(0, Number(overrideThrottleMs) || 0);
-  }
-  const envVal = process.env.LIVE_EMIT_THROTTLE_MS;
-  if (envVal !== undefined && envVal !== '') {
-    const parsed = Number(envVal);
-    if (!Number.isNaN(parsed) && parsed >= 0) {
-      return parsed;
-    }
-  }
-  return DEFAULT_LIVE_EMIT_THROTTLE_MS;
-}
-
-function resolveLiveDomPollMs(overridePollMs) {
-  if (overridePollMs !== undefined && overridePollMs !== null) {
-    const num = Number(overridePollMs);
-    if (num === 0) return 0;
-    if (!Number.isNaN(num) && num > 0) return Math.max(250, num);
-  }
-  const envVal = process.env.LIVE_DOM_POLL_MS;
-  if (envVal !== undefined && envVal !== '') {
-    const parsed = Number(envVal);
-    if (parsed === 0) return 0;
-    if (!Number.isNaN(parsed) && parsed > 0) {
-      return Math.max(250, parsed);
-    }
-  }
-  return DEFAULT_LIVE_DOM_POLL_MS;
-}
 
 export function createInitialDiagnostics() {
   return {
@@ -211,8 +185,8 @@ export const streamingState = {
   domSyncTimer: null,
   marketCheckTimer: null,
   monitoredSymbols: [],
-  intervalMs: 30000,
-  domPollMs: DEFAULT_LIVE_DOM_POLL_MS,
+  intervalMs: resolveStreamIntervalMs(),
+  domPollMs: resolveLiveDomPollMs(),
   maxConcurrentTabs: getMaxStreamSymbols(),
   startTime: null,
   lastFlushTime: null,
@@ -233,7 +207,7 @@ export const streamingState = {
 export function handleWebSocketFrame(symbol, payloadData, meta = {}) {
   if (!payloadData || typeof payloadData !== 'string') return;
 
-  const isDebug = process.env.DEBUG_WS === 'true';
+  const isDebug = isDebugWsEnabled();
   const opcode = meta?.opcode ?? null;
 
   let frameType = 'TEXT_OTHER';
@@ -492,7 +466,7 @@ function applyDomResultToState(symbol, state, domResult, { forceDirty = false, m
     streamingState.diagnostics.domUpdatesEmitted += 1;
     emitOrderbookUpdate(symbol, state, { marketSessionFn });
 
-    if (process.env.DEBUG_WS === 'true') {
+    if (isDebugWsEnabled()) {
       console.log(`🔄 [DOM Sync ${symbol}] Update live: price=${state.lastPrice} rows=${formattedList.length}`);
     }
   }
@@ -743,7 +717,7 @@ export function checkMarketClosingTime() {
  */
 export async function startRealtimeOrderbookStream(
   symbols = [],
-  { intervalMs = 30000, domPollMs = null, headless = true, maxSymbols: overrideMaxSymbols = null, _deps = {} } = {}
+  { intervalMs = null, domPollMs = null, headless = true, maxSymbols: overrideMaxSymbols = null, _deps = {} } = {}
 ) {
   if (streamingState.isRunning) {
     return {
@@ -768,12 +742,12 @@ export async function startRealtimeOrderbookStream(
     applyCookiesFn = applyCookies,
     getWatchlistSymbolsFn = getWatchlistSymbols,
     ensurePageAuthenticatedFn = ensurePageAuthenticated,
-    staggerRangeMs = [500, 1000],
-    settleDelayMs = 1200,
+    staggerRangeMs = captureConfig.capture.staggerRangeMs,
+    settleDelayMs = captureConfig.stream.settleDelayMs,
   } = _deps;
 
-  const maxConcurrentTabs = getMaxStreamSymbols(process.env, overrideMaxSymbols);
-  const configuredIntervalMs = Number(process.env.STREAM_INTERVAL_MS) || intervalMs || 30000;
+  const maxConcurrentTabs = getMaxStreamSymbols(undefined, overrideMaxSymbols);
+  const configuredIntervalMs = resolveStreamIntervalMs(intervalMs);
   const configuredDomPollMs = resolveLiveDomPollMs(domPollMs);
   const startupStart = performance.now();
 

@@ -550,7 +550,7 @@ export async function captureOrderbookSnapshotOnly(
   const batchStartTime = performance.now();
 
   try {
-    const resolvedConcurrency = getMaxConcurrentTabs(process.env, maxConcurrency);
+    const resolvedConcurrency = getMaxConcurrentTabs(undefined, maxConcurrency);
     console.log(
       `🚀 [Orderbook Fallback Snapshot] Memulai capture Orderbook terakhir secara paralel (headless: ${headless}, maxTabs: ${resolvedConcurrency})...`
     );

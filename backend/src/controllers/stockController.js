@@ -19,6 +19,7 @@ import {
   getOrderbookSummaries,
 } from '../models/stockModel.js';
 import { isValidSqlDate } from '../utils/formatters.js';
+import { captureConfig } from '../config/captureConfig.js';
 
 /**
  * Controller: Menjalankan capture snapshot Orderbook terakhir (Fallback di luar jam bursa / On-Demand)
@@ -87,10 +88,13 @@ export async function handleCaptureBroksum(req, res, next) {
  */
 export async function handleStartOrderbookStream(req, res, next) {
   try {
-    const { symbols, intervalSeconds = 30, headless = true } = req.body || {};
+    const { symbols, intervalSeconds, headless = true } = req.body || {};
     console.log('📥 Menerima permintaan POST /api/stream/orderbook/start...');
 
-    const intervalMs = Math.max(5000, Number(intervalSeconds || 30) * 1000);
+    const intervalMs =
+      intervalSeconds !== undefined && intervalSeconds !== null && intervalSeconds !== ''
+        ? Math.max(5000, Number(intervalSeconds) * 1000)
+        : captureConfig.stream.intervalMs;
 
     const result = await startRealtimeOrderbookStream(
       Array.isArray(symbols) && symbols.length > 0 ? symbols : [],
@@ -252,7 +256,7 @@ export function handleStreamOrderbookLive(req, res) {
     if (!res.writableEnded && !res.destroyed) {
       res.write(': heartbeat\n\n');
     }
-  }, 25000);
+  }, captureConfig.stream.sseHeartbeatMs);
   if (typeof heartbeatTimer.unref === 'function') {
     heartbeatTimer.unref();
   }

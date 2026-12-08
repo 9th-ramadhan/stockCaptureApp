@@ -880,7 +880,7 @@ export async function captureBrokerSummaryOnly(
   const batchStartTime = performance.now();
 
   try {
-    const resolvedConcurrency = getMaxConcurrentTabs(process.env, maxConcurrency);
+    const resolvedConcurrency = getMaxConcurrentTabs(undefined, maxConcurrency);
     const modeTitle = dateInfo.isHistorical
       ? `Broker Summary historis (${dateInfo.startDate} s.d. ${dateInfo.endDate}, ${dateInfo.tradingDates.length} hari bursa)`
       : 'Broker Summary harian';

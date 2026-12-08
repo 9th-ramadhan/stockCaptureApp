@@ -3,13 +3,17 @@ import path from 'path';
 import { performance } from 'perf_hooks';
 import puppeteer from 'puppeteer';
 import { randomDelay } from '../utils/formatters.js';
+import {
+  captureConfig,
+  HARD_MAX_CONCURRENT_TABS,
+  DEFAULT_MAX_CONCURRENT_TABS,
+} from '../config/captureConfig.js';
 
 export const DEFAULT_SCRAPER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-export const HARD_MAX_CONCURRENT_TABS = 4;
-export const DEFAULT_MAX_CONCURRENT_TABS = 4;
-export const BLOCKED_RESOURCE_TYPES = ['image', 'font', 'media'];
+export { HARD_MAX_CONCURRENT_TABS, DEFAULT_MAX_CONCURRENT_TABS };
+export const BLOCKED_RESOURCE_TYPES = captureConfig.capture.blockedResourceTypes;
 
 /**
  * Mengklam nilai batas konkurensi agar selalu berada di rentang [min, max].
@@ -37,14 +41,15 @@ export function resolveConcurrencyLimit(
 }
 
 /**
- * Membaca MAX_CONCURRENT_TABS secara dinamis (diklamp 1..4, default 4).
+ * Membaca batas maksimal tab paralel capture statis dari `captureConfig` secara dinamis (diklamp 1..4).
  *
- * @param {Record<string, string|undefined>} [env=process.env]
+ * @param {Object} [config=captureConfig]
  * @param {number|null} [override=null]
  * @returns {number}
  */
-export function getMaxConcurrentTabs(env = process.env, override = null) {
-  return resolveConcurrencyLimit(override ?? env?.MAX_CONCURRENT_TABS, {
+export function getMaxConcurrentTabs(config = captureConfig, override = null) {
+  const raw = override ?? config?.capture?.maxConcurrentTabs ?? config?.maxConcurrentTabs;
+  return resolveConcurrencyLimit(raw, {
     defaultLimit: DEFAULT_MAX_CONCURRENT_TABS,
     min: 1,
     max: HARD_MAX_CONCURRENT_TABS,
@@ -52,20 +57,20 @@ export function getMaxConcurrentTabs(env = process.env, override = null) {
 }
 
 /**
- * Membaca MAX_STREAM_SYMBOLS secara dinamis (diklamp 1..4 dan dibatasi MAX_CONCURRENT_TABS).
+ * Membaca batas maksimal emiten Orderbook stream dari `captureConfig` secara dinamis (diklamp 1..4).
+ * Bersifat independen terhadap `capture.maxConcurrentTabs` agar batas tab snapshot statis tidak membatasi stream.
  *
- * @param {Record<string, string|undefined>} [env=process.env]
+ * @param {Object} [config=captureConfig]
  * @param {number|null} [override=null]
  * @returns {number}
  */
-export function getMaxStreamSymbols(env = process.env, override = null) {
-  const maxTabs = getMaxConcurrentTabs(env);
-  const streamLimit = resolveConcurrencyLimit(override ?? env?.MAX_STREAM_SYMBOLS, {
-    defaultLimit: maxTabs,
+export function getMaxStreamSymbols(config = captureConfig, override = null) {
+  const raw = override ?? config?.stream?.maxStreamSymbols ?? config?.maxStreamSymbols;
+  return resolveConcurrencyLimit(raw, {
+    defaultLimit: DEFAULT_MAX_CONCURRENT_TABS,
     min: 1,
     max: HARD_MAX_CONCURRENT_TABS,
   });
-  return Math.min(streamLimit, maxTabs);
 }
 
 /**
@@ -335,7 +340,7 @@ export async function runParallelTabWorkerPool({
   maxConcurrency = getMaxConcurrentTabs(),
   viewport = { width: 1920, height: 1080 },
   blockHeavyResources = true,
-  staggerRangeMs = [500, 1000],
+  staggerRangeMs = captureConfig.capture.staggerRangeMs,
   betweenTaskDelayRangeMs = [300, 700],
   modeLabel = 'CAPTURE',
   batchStartTime = null,

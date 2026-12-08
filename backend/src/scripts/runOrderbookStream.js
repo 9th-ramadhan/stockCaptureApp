@@ -4,6 +4,7 @@ import {
   isPastClosingTime,
   executeHybridTask,
 } from './runnerHelper.js';
+import { captureConfig } from '../config/captureConfig.js';
 
 const { writeLog } = createTaskLogger('orderbook_stream.log');
 
@@ -44,7 +45,10 @@ async function run() {
       const res = await fetch(startUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ intervalSeconds: 30, headless: true }),
+        body: JSON.stringify({
+          intervalSeconds: Math.max(5, Math.round(captureConfig.stream.intervalMs / 1000)),
+          headless: true,
+        }),
       });
       const data = await res.json();
       if (res.ok) {
@@ -116,7 +120,10 @@ async function run() {
       );
       const pool = (await import('../config/db.js')).default;
 
-      const startResult = await startRealtimeOrderbookStream([], { intervalMs: 30000, headless: true });
+      const startResult = await startRealtimeOrderbookStream([], {
+        intervalMs: captureConfig.stream.intervalMs,
+        headless: true,
+      });
       writeLog(
         `✅ Real-Time Orderbook Stream mandiri aktif | Emiten (${startResult.monitoredSymbols?.length ?? 0}/${startResult.maxConcurrentTabs ?? '-'} tab paralel): ${(startResult.monitoredSymbols || []).join(', ') || '-'} | Startup: ${startResult.startupDurationSeconds ?? '-'}s | Flush awal: ${startResult.lastFlushDurationMs ?? '-'}ms`
       );
