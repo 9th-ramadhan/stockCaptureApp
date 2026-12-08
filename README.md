@@ -58,7 +58,7 @@ Dashboard monitoring berjalan di `http://localhost:5173`.
 
 ### 3. Verifikasi & Pengujian
 ```powershell
-# Unit & Feature test backend (88 tests)
+# Unit & Feature test backend (109 tests; pastikan MySQL aktif untuk 3 test integrasi DB)
 cd backend
 npm test
 
@@ -70,7 +70,30 @@ npm run build
 
 ---
 
+## 📦 Daftar Script Siap Pakai (`package.json`)
+
+### Backend (`cd backend`)
+
+| Script | Perintah | Fungsi |
+|---|---|---|
+| Server Produksi / Dev | `npm start` / `npm run dev` | Menjalankan server REST API & SSE Express (`--watch` pada `dev`) |
+| Autentikasi | `npm run login` | Login Stockbit interaktif dan simpan sesi ke `cookies.json` |
+| Migrasi & Backup DB | `npm run db:migrate` / `npm run db:backup` | Membuat/memigrasi skema tabel atau ekspor SQL dump ke `database/backups/` |
+| Reset Bersih DB | `npm run db:fresh` | Backup SQL otomatis lalu `DROP` & migrasi ulang database (tambahkan `-- --skip-backup` untuk lewati backup) |
+| Streaming & Snapshot | `npm run stream:orderbook` / `npm run capture:orderbook` | Streaming Orderbook CDP WebSocket atau snapshot *on-demand* |
+| Broker Summary | `npm run capture:broksum` | Capture Broker Summary harian/historis (opsi: `-- --start=YYYY-MM-DD --end=YYYY-MM-DD --symbols=BBCA,BBRI`) |
+| Pengujian | `npm test` | Menjalankan seluruh 109 unit & feature test backend |
+
+### Frontend (`cd frontend`)
+
+| Script | Perintah | Fungsi |
+|---|---|---|
+| Server Dev / Preview | `npm run dev` / `npm run preview` | Menjalankan Vite dev server (`localhost:5173`) atau preview hasil build |
+| Lint & Build | `npm run lint` / `npm run build` | Pemeriksaan ESLint dan kompilasi bundle produksi |
+
+---
+
 ## 📖 Dokumentasi Lengkap
 
-- 👉 **[Dokumentasi Backend (`backend/README.md`)](./backend/README.md)** — Konfigurasi `.env`, skema database, autentikasi Chrome/cookies, spesifikasi REST API & SSE, Windows Task Scheduler, dan pengujian.
+- 👉 **[Dokumentasi Backend (`backend/README.md`)](./backend/README.md)** — Daftar script siap pakai, konfigurasi `.env` & dinamis (`src/config/captureConfig.js`), skema database, autentikasi Chrome/cookies, spesifikasi REST API & SSE, Windows Task Scheduler, dan pengujian.
 - 👉 **[Dokumentasi Frontend (`frontend/README.md`)](./frontend/README.md)** — Konfigurasi `VITE_API_BASE_URL`, arsitektur SSE `EventSource`, dan panduan 3 tab monitoring.

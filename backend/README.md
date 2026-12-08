@@ -2,7 +2,7 @@
 
 Backend service berbasis **Node.js**, **Express.js (ES Modules)**, **Puppeteer**, **Chrome DevTools Protocol (CDP)**, **Server-Sent Events (SSE)**, dan **MySQL (`mysql2/promise`)** yang dirancang untuk:
 1. **Streaming Real-Time Orderbook (Mode 2):** Menangkap antrean Bid/Offer (level 1–10) secara real-time via WebSocket CDP selama jam bursa BEI (`09:55–17:16 WITA`):
-   - **Push Instan via SSE (`GET /api/stream/orderbook/live`):** Setiap pembaruan `latestOrderbookMap` dipancarkan melalui `EventEmitter` (`orderbookEvents`) dengan *micro-throttle* `250 ms` per emiten agar tampilan frontend tampil seketika tanpa menunggu siklus simpan database.
+   - **Push Instan via SSE (`GET /api/stream/orderbook/live`):** Setiap pembaruan `latestOrderbookMap` dipancarkan melalui `EventEmitter` (`orderbookEvents`) dengan *micro-throttle* `250 ms` per emiten (`stream.liveEmitThrottleMs` di `src/config/captureConfig.js`) agar tampilan frontend tampil seketika tanpa menunggu siklus simpan database.
    - **Staging Flush & ETL Ringkasan Sesi:** Menyimpan sampling per `30 detik` ke tabel staging `stg_orderbook_entries`, lalu diagregasi ke `orderbook_session_summaries` + `TRUNCATE` staging secara aman melalui finalisasi ETL.
    - **Mekanisme Fallback Otomatis:** Apabila runner `stream:orderbook` dijalankan di luar jam operasional (malam hari atau akhir pekan), sistem otomatis mendeteksi status `isPastClosingTime()` dan beralih menjalankan **capture snapshot Orderbook terakhir** lalu menyimpannya ke database dengan status sesi `AFTER_HOURS`.
 2. **Capture Broker Summary Harian & Historis (Mode 1):** Ekstraksi batch rekapitulasi data broker transaksi harian maupun rentang tanggal (`startDate` & `endDate`, otomatis melewati akhir pekan/libur bursa) dengan deduplikasi otomatis per tanggal transaksi.
@@ -16,7 +16,9 @@ Backend service berbasis **Node.js**, **Express.js (ES Modules)**, **Puppeteer**
 - [Struktur Folder](#-struktur-folder)
 - [Prasyarat Sistem](#-prasyarat-sistem)
 - [Instalasi & Migrasi Database](#-instalasi--migrasi-database)
+- [Script Siap Pakai (package.json)](#-script-siap-pakai-packagejson)
 - [Konfigurasi Environment (.env)](#-konfigurasi-environment-env)
+- [Konfigurasi Dinamis (src/config/captureConfig.js)](#-konfigurasi-dinamis-srcconfigcaptureconfigjs)
 - [Skema Database & Relasi](#-skema-database--relasi)
 - [Manajemen Sesi & Autentikasi Stockbit](#-manajemen-sesi--autentikasi-stockbit)
 - [Dokumentasi REST API & SSE](#-dokumentasi-rest-api--sse)
@@ -32,7 +34,7 @@ Backend service berbasis **Node.js**, **Express.js (ES Modules)**, **Puppeteer**
 1. **Streaming Real-Time Orderbook via Chrome DevTools Protocol (CDP) + Live SSE Push:**
    - Mendengarkan event jaringan `Network.webSocketFrameReceived` langsung dari aliran WebSocket Stockbit (maks. 4 tab paralel).
    - Dilengkapi **parser adaptif** (JSON/Socket.io text frames) serta **DOM reader fallback aktif** agar seluruh level antrean (1–10) selalu tersinkronisasi presisi di memori (`latestOrderbookMap`).
-   - **Live SSE Push (`orderbookEvents`):** `EventEmitter` dengan *leading + trailing micro-throttle* `250 ms` (`LIVE_EMIT_THROTTLE_MS`) memancarkan event `snapshot`, `orderbook_update`, `flush_complete`, dan `stream_status` secara langsung ke frontend via `GET /api/stream/orderbook/live`.
+   - **Live SSE Push (`orderbookEvents`):** `EventEmitter` dengan *leading + trailing micro-throttle* `250 ms` (`stream.liveEmitThrottleMs`) memancarkan event `snapshot`, `orderbook_update`, `flush_complete`, dan `stream_status` secara langsung ke frontend via `GET /api/stream/orderbook/live`.
    - **Throttling 30 Detik & Staging ETL:** Timer otomatis melakukan flushing bulk insert ke `stg_orderbook_entries` ketika `isDirty = true`, lalu dapat difinalisasi ke `orderbook_session_summaries` (+ `TRUNCATE` staging aman di luar transaksi).
 2. **Batch Capture Broker Summary Harian & Historis (Broksum):**
    - Mendukung capture harian maupun rentang tanggal historis (`startDate` & `endDate`) dengan melewati hari libur/akhir pekan secara otomatis.
@@ -122,6 +124,7 @@ backend/
 │   └── task_scheduler.log               # Log umum Windows Task Scheduler
 ├── src/
 │   ├── config/
+│   │   ├── captureConfig.js             # Konfigurasi dinamis capture, streaming SSE, dan debug
 │   │   └── db.js                        # MySQL connection pool
 │   ├── controllers/
 │   │   ├── healthController.js          # Handler /api/health dan /api/db-check
@@ -149,7 +152,8 @@ backend/
 │   │   └── brokerSummaryScraperService.js # Scraper Broker Summary harian & rentang historis
 │   ├── utils/
 │   │   ├── formatters.js                # Parser angka singkatan, tanggal & validator SQL date
-│   │   └── marketScheduleHelper.js      # Penentu sesi bursa BEI & kalender hari bursa WITA
+│   │   ├── marketScheduleHelper.js      # Penentu sesi bursa BEI & kalender hari bursa WITA
+│   │   └── stockbitProtoDecoder.js      # Dekoder frame WebSocket biner Protobuf Stockbit
 │   └── server.js                        # HTTP server Express + CORS frontend
 ├── tests/
 │   ├── Feature/                         # Feature test API Express, error handler & SSE
@@ -202,7 +206,61 @@ npm run dev
 
 ---
 
-## ⚙️ Konfigurasi Environment (.env)
+## 📦 Script Siap Pakai (`package.json`)
+
+Seluruh perintah operasional di bawah ini dijalankan dari direktori `backend/`:
+
+### Ringkasan Daftar Script
+
+| Script | Perintah | Fungsi Utama |
+|---|---|---|
+| `start` | `npm start` | Menjalankan server API & SSE Express dalam mode produksi/reguler |
+| `dev` | `npm run dev` | Menjalankan server Express dengan `--watch` (auto-reload saat kode diubah) |
+| `login` | `npm run login` | Membuka sesi login Stockbit interaktif dan menyimpan cookie ke `cookies.json` |
+| `db:migrate` | `npm run db:migrate` | Membuat database `stock_capture_db` (jika belum ada) dan menjalankan migrasi bertahap |
+| `db:backup` | `npm run db:backup` | Mengekspor seluruh isi database ke berkas `.sql` di `database/backups/` via `mysqldump` |
+| `db:fresh` | `npm run db:fresh` | Backup SQL otomatis (opsional lewati dengan `--skip-backup`), lalu `DROP` & migrasi ulang |
+| `stream:orderbook` | `npm run stream:orderbook` | Menjalankan streaming real-time Orderbook (otomatis fallback snapshot jika di luar jam bursa) |
+| `capture:orderbook` | `npm run capture:orderbook` | Mengambil snapshot Orderbook terakhir secara paralel (*on-demand*) untuk watchlist |
+| `capture:broksum` | `npm run capture:broksum` | Mengambil rekap Broker Summary harian atau rentang tanggal historis secara paralel |
+| `test` | `npm test` | Menjalankan seluruh unit test dan feature test (`node --test tests/**/*.test.js`) |
+
+### Contoh Penggunaan Siap Pakai (PowerShell)
+
+```powershell
+cd d:\UserData\user\Code\stockCaptureApp\backend
+
+# 1. Server Backend & Pengembangan
+npm start                        # Jalankan server HTTP + SSE reguler
+npm run dev                      # Jalankan server dengan hot-reload (node --watch)
+
+# 2. Autentikasi & Pemeliharaan Database
+npm run login                    # Login manual Stockbit dan simpan ke cookies.json
+npm run db:migrate               # Jalankan migrasi skema & tabel staging/summary
+npm run db:backup                # Backup database menjadi file SQL dump
+npm run db:fresh                 # Backup otomatis lalu reset bersih database (untuk demo)
+npm run db:fresh -- --skip-backup # Reset bersih database tanpa membuat backup baru
+
+# 3. Capture & Streaming Data Stockbit
+npm run stream:orderbook         # Mulai real-time streaming Orderbook (Mode 2)
+npm run capture:orderbook        # Ambil snapshot Orderbook terakhir secara on-demand
+npm run capture:broksum          # Ambil Broker Summary hari ini untuk seluruh watchlist
+
+# Filter tanggal & emiten tertentu pada capture Broker Summary:
+npm run capture:broksum -- --start=2026-11-24 --end=2026-11-28 --symbols=BBCA,BBRI
+
+# 4. Pengujian Otomatis
+npm test                         # Jalankan seluruh 109 unit & feature test
+```
+
+> [!NOTE]
+> Runner `stream:orderbook`, `capture:orderbook`, dan `capture:broksum` bekerja secara **hybrid**: jika server Express sedang berjalan (`npm run dev` / `npm start`), skrip otomatis memanggil REST API server; jika server tidak aktif, skrip mengeksekusi Puppeteer dan pool database secara mandiri.
+
+---
+
+## ⚙️ Konfigurasi Environment (`.env`)
+
+File `.env` hanya menyimpan parameter infrastruktur, kredensial database, autentikasi sesi, CORS, dan jalur lokal mesin.
 
 | Variabel | Tipe | Default | Keterangan |
 |---|---|---|---|
@@ -214,13 +272,28 @@ npm run dev
 | `DB_NAME` | String | `stock_capture_db` | Nama database |
 | `COOKIES_PATH`| String | `./cookies.json` | Path file cookies Stockbit (jika tidak memakai `CHROME_BROWSER_URL`) |
 | `CHROME_BROWSER_URL` | String | `""` | URL Chrome Remote Debugging (mis. `http://127.0.0.1:9222`) untuk memakai sesi Chrome asli tanpa `cookies.json` |
-| `MAX_CONCURRENT_TABS` | Number | `4` | Batas maksimal tab worker paralel (diklamp `1–4`) untuk capture statis (`BROKSUM` & `ORDERBOOK`) |
-| `STREAM_INTERVAL_MS` | Number | `30000` | Interval sampling Orderbook (30 detik) |
-| `MAX_STREAM_SYMBOLS` | Number | `4` | Batas maksimal emiten stream simultan (selaras batas 4 tab paralel) |
-| `LIVE_EMIT_THROTTLE_MS` | Number | `250` | Micro-throttle push event SSE `orderbook_update` per emiten (ms) |
-| `LIVE_DOM_POLL_MS` | Number | `750` | Interval pembacaan cepat DOM tab Puppeteer (*Live DOM Observer*) untuk push instan ke SSE (`0` = nonaktif) |
-| `DEBUG_WS` | Boolean | `false` | Cetak sampel frame mentah WebSocket & diagnostik DOM sync ke konsol |
 | `CORS_ORIGINS` | String | `http://localhost:5173,http://127.0.0.1:5173` | Daftar origin frontend yang diizinkan oleh middleware CORS (dipisahkan koma) |
+| `STOCKBIT_COOKIES` | String | `""` | Opsional: cookies Stockbit langsung dalam format JSON string |
+| `CHROME_BIN` | String | `""` | Opsional: jalur executable Chrome/Chromium kustom jika tidak terdeteksi otomatis |
+
+---
+
+## 🎛 Konfigurasi Dinamis (`src/config/captureConfig.js`)
+
+Pengaturan operasional *worker pool*, interval *streaming* Orderbook, *throttling* SSE, dan flag diagnostik dikelola terpusat di [captureConfig.js](file:///d:/UserData/user/Code/stockCaptureApp/backend/src/config/captureConfig.js) agar lebih terstruktur dan mudah disesuaikan tanpa mengubah `.env`.
+
+| Key Konfigurasi | Tipe | Default | Keterangan |
+|---|---|---|---|
+| `capture.maxConcurrentTabs` | Number | `2` | Batas maksimal tab worker paralel (diklamp `1–4`) untuk capture statis (`BROKSUM` & `ORDERBOOK`) |
+| `capture.staggerRangeMs` | Array | `[500, 1000]` | Jeda bertahap antar-tab saat startup paralel `[minMs, maxMs]` untuk menghindari lonjakan request |
+| `capture.blockedResourceTypes` | Array | `['image', 'font', 'media']` | Tipe resource browser yang diblokir selama scraping demi efisiensi RAM & bandwidth |
+| `stream.maxStreamSymbols` | Number | `4` | Batas maksimal emiten yang di-stream bersamaan (diklamp `1–4`, independen dari `capture.maxConcurrentTabs`) |
+| `stream.intervalMs` | Number | `30000` | Interval sampling & bulk insert ke tabel staging `stg_orderbook_entries` (30 detik) |
+| `stream.liveEmitThrottleMs` | Number | `250` | Micro-throttle push event SSE `orderbook_update` per emiten (ms) |
+| `stream.liveDomPollMs` | Number | `750` | Interval pembacaan cepat DOM tab Puppeteer (*Live DOM Observer*) sebagai cadangan (`0` = nonaktif, minimal `250` ms) |
+| `stream.sseHeartbeatMs` | Number | `25000` | Interval pengiriman komentar `: heartbeat` pada koneksi SSE `GET /api/stream/orderbook/live` |
+| `stream.settleDelayMs` | Number | `1200` | Waktu tunggu awal setelah tab stream dibuka sebelum flush pertama dijalankan (ms) |
+| `debug.ws` | Boolean | `false` | Set `true` untuk mencetak sampel frame mentah WebSocket & diagnostik DOM sync ke konsol |
 
 ---
 
@@ -348,7 +421,7 @@ Metode ini **tidak membutuhkan `cookies.json`** dan **tidak bergantung pada `npm
 
 1. Jalankan Google Chrome dengan flag `--remote-debugging-port=9222` dan folder profil khusus (`--user-data-dir`):
    ```powershell
-   & "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="C:\ChromeStockbitProfile"
+   "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="C:\ChromeStockbitProfile"
    ```
    *(Anda juga bisa membuat shortcut Chrome di Desktop dengan target argumen di atas.)*
 2. Di jendela Chrome yang terbuka, login ke [https://stockbit.com](https://stockbit.com) secara manual **satu kali saja**. Seluruh cookie `HttpOnly`, subdomain (`api.stockbit.com`, `wss-*.stockbit.com`), dan sesi login tersimpan permanen di folder `C:\ChromeStockbitProfile`.
@@ -733,17 +806,17 @@ Register-ScheduledTask -TaskName "StockbitDailyBrokerSummary" -Action $actionBs 
 
 ## 🛡 Strategi CDP WebSocket, SSE Push, Worker Pool & Throttling 30 Detik
 
-1. **Eksekusi Paralel Maksimal 4 Tab & Staggered Start:**
-   - Capture statis (`BROKSUM` dan fallback `ORDERBOOK`) memakai pola *Reusable Tab Worker Pool* hingga maksimal 4 tab paralel (`MAX_CONCURRENT_TABS=4`) yang menggunakan ulang tab worker untuk seluruh antrean emiten.
-   - Mode streaming (`stream:orderbook`) membuka maksimal 4 tab paralel (`MAX_STREAM_SYMBOLS=4`) dengan *staggered start* (`500–1000 ms`) untuk menghindari rate-limit/WAF Stockbit.
+1. **Eksekusi Paralel & Staggered Start:**
+   - Capture statis (`BROKSUM` dan fallback `ORDERBOOK`) memakai pola *Reusable Tab Worker Pool* (default `capture.maxConcurrentTabs = 2`, maksimal `4` di `src/config/captureConfig.js`) yang menggunakan ulang tab worker untuk seluruh antrean emiten.
+   - Mode streaming (`stream:orderbook`) membuka hingga `4` tab paralel (`stream.maxStreamSymbols = 4`) dengan *staggered start* (`capture.staggerRangeMs = [500, 1000]`) untuk menghindari rate-limit/WAF Stockbit.
 2. **Efisiensi Memori & Bandwidth:**
-   Saat membuka tab emiten untuk snapshot maupun streaming, resource berat seperti gambar (`image`), font (`font`), dan media otomatis diblokir via `setRequestInterception(true)`.
+   Saat membuka tab emiten untuk snapshot maupun streaming, resource berat seperti `image`, `font`, dan `media` (`capture.blockedResourceTypes`) otomatis diblokir via `setRequestInterception(true)`.
 3. **Kombinasi CDP Binary Protobuf Decoder + Live DOM Observer (`750 ms`):**
-   Stockbit memancarkan data harga dan antrean Orderbook via WebSocket dalam format **binary Protobuf** (`opcode=2`: payload `#O|<SYMBOL>|<BID/OFFER>|...` untuk level 1–10 serta tick harga/perubahan persen). [stockbitProtoDecoder.js](file:///d:/UserData/user/Code/stockCaptureApp/backend/src/utils/stockbitProtoDecoder.js) mendekode frame biner tersebut secara instan dengan latensi milidetik dan menggabungkan sisi `BID` + `OFFER` ke `latestOrderbookMap`. Jika aliran WebSocket tidak tersedia, **Live DOM Sync** (`750 ms`, `LIVE_DOM_POLL_MS`) dengan *fingerprint diffing* bertindak sebagai fallback tanpa menimpa data WS yang lebih lengkap. Statistik diagnostik (`wsFramesTotal`, `wsBinaryFrames`, `wsParsedUpdates`, `domUpdatesEmitted`, `domEmptyCount`, `domErrorCount`) tersedia di `GET /api/stream/orderbook/status` serta dapat diinspeksi di konsol via `DEBUG_WS=true`.
+   Stockbit memancarkan data harga dan antrean Orderbook via WebSocket dalam format **binary Protobuf** (`opcode=2`: payload `#O|<SYMBOL>|<BID/OFFER>|...` untuk level 1–10 serta tick harga/perubahan persen). [stockbitProtoDecoder.js](file:///d:/UserData/user/Code/stockCaptureApp/backend/src/utils/stockbitProtoDecoder.js) mendekode frame biner tersebut secara instan dengan latensi milidetik dan menggabungkan sisi `BID` + `OFFER` ke `latestOrderbookMap`. Jika aliran WebSocket tidak tersedia, **Live DOM Sync** (`stream.liveDomPollMs = 750 ms`) dengan *fingerprint diffing* bertindak sebagai fallback tanpa menimpa data WS yang lebih lengkap. Statistik diagnostik (`wsFramesTotal`, `wsBinaryFrames`, `wsParsedUpdates`, `domUpdatesEmitted`, `domEmptyCount`, `domErrorCount`) tersedia di `GET /api/stream/orderbook/status` serta dapat diinspeksi di konsol via `debug.ws = true`.
 4. **Live UI Push via EventEmitter & SSE (`250 ms` Micro-Throttle):**
-   Agar tampilan Orderbook di frontend tampil seketika dengan latensi minimal tanpa *polling* berat dan tanpa menunggu flush DB 30 detik, setiap pembaruan `latestOrderbookMap` memicu `orderbookEvents` (*leading + trailing micro-throttle* `250 ms` per emiten) yang langsung diteruskan ke klien via `GET /api/stream/orderbook/live`.
+   Agar tampilan Orderbook di frontend tampil seketika dengan latensi minimal tanpa *polling* berat dan tanpa menunggu flush DB 30 detik, setiap pembaruan `latestOrderbookMap` memicu `orderbookEvents` (*leading + trailing micro-throttle* `stream.liveEmitThrottleMs = 250 ms` per emiten) yang langsung diteruskan ke klien via `GET /api/stream/orderbook/live`.
 5. **Penyimpanan Berkala (Throttling 30 Detik) & ETL Staging:**
-   Alih-alih melakukan penulisan database pada setiap tick milidetik yang menyebabkan lonjakan CPU/Disk, sistem melakukan *sampling snapshot* setiap 30 detik ke `stg_orderbook_entries` melalui satu timer throttling global, memancarkan `flush_complete`, dan mendukung finalisasi ETL ke `orderbook_session_summaries` + `TRUNCATE` staging secara aman.
+   Alih-alih melakukan penulisan database pada setiap tick milidetik yang menyebabkan lonjakan CPU/Disk, sistem melakukan *sampling snapshot* setiap `30 detik` (`stream.intervalMs`) ke `stg_orderbook_entries` melalui satu timer throttling global, memancarkan `flush_complete`, dan mendukung finalisasi ETL ke `orderbook_session_summaries` + `TRUNCATE` staging secara aman.
 
 ---
 
@@ -756,8 +829,8 @@ cd backend
 npm test
 ```
 
-- Mencakup **88 test** (29 suite di `tests/Unit/` dan `tests/Feature/`), termasuk pengujian parser angka/tanggal, jadwal bursa BEI, OTP/auth cookies guard, worker pool paralel, validasi staging/broksum, `EventEmitter` + micro-throttle (`OrderbookLiveEventsTest.test.js`), serta streaming SSE & cleanup listener (`OrderbookLiveSseApiTest.test.js`).
-- Unit test dan feature test SSE/API berjalan mandiri dengan dependency injection / mock tanpa bergantung pada browser Chrome atau koneksi Stockbit langsung.
+- Mencakup **109 test** (31 suite di `tests/Unit/` dan `tests/Feature/`), termasuk pengujian konfigurasi dinamis (`CaptureConfigTest.test.js`), parser angka/tanggal, jadwal bursa BEI, OTP/auth cookies guard, worker pool paralel, validasi staging/broksum, `EventEmitter` + micro-throttle (`OrderbookLiveEventsTest.test.js`), serta streaming SSE & cleanup listener (`OrderbookLiveSseApiTest.test.js`).
+- Unit test dan sebagian besar feature test berjalan mandiri dengan dependency injection / mock, sedangkan 3 test integrasi MySQL di `StagingAndBroksumApiTest.test.js` dan `OrderbookStagingModelTest.test.js` memerlukan layanan MySQL aktif pada host/port yang terkonfigurasi di `.env`.
 
 ---
 
