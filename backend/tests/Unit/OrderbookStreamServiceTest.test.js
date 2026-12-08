@@ -98,8 +98,6 @@ describe('OrderbookStreamServiceTest (Unit)', () => {
     const savedRecords = [];
     const warnings = [];
     const origWarn = console.warn;
-    const prevMaxTabs = process.env.MAX_CONCURRENT_TABS;
-    delete process.env.MAX_CONCURRENT_TABS;
     console.warn = (...args) => warnings.push(args.join(' '));
 
     try {
@@ -196,8 +194,6 @@ describe('OrderbookStreamServiceTest (Unit)', () => {
       }
     } finally {
       console.warn = origWarn;
-      if (prevMaxTabs === undefined) delete process.env.MAX_CONCURRENT_TABS;
-      else process.env.MAX_CONCURRENT_TABS = prevMaxTabs;
     }
   });
 

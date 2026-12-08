@@ -52,7 +52,7 @@ function createMockBrowser({ isConnected = false } = {}) {
 }
 
 describe('ParallelWorkerPoolTest (Unit)', () => {
-  it('harus membuka maksimal Math.min(MAX_CONCURRENT_TABS, symbols.length) tab, menggunakan ulang tab, dan memblokir resource berat', async () => {
+  it('harus membuka maksimal Math.min(capture.maxConcurrentTabs, symbols.length) tab, menggunakan ulang tab, dan memblokir resource berat', async () => {
     const mock = createMockBrowser();
     const visitedByPage = new Map();
 

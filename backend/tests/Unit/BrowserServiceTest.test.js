@@ -243,12 +243,19 @@ describe('BrowserServiceTest (Unit)', () => {
       assert.strictEqual(resolveConcurrencyLimit(10), 4);
     });
 
-    it('getMaxConcurrentTabs dan getMaxStreamSymbols harus membaca env secara dinamis dan dibatasi maksimal 4', () => {
+    it('getMaxConcurrentTabs dan getMaxStreamSymbols harus membaca config secara dinamis, diklamp 1..4, dan independen satu sama lain', () => {
       assert.strictEqual(getMaxConcurrentTabs({}), 4);
-      assert.strictEqual(getMaxConcurrentTabs({ MAX_CONCURRENT_TABS: '3' }), 3);
-      assert.strictEqual(getMaxConcurrentTabs({ MAX_CONCURRENT_TABS: '9' }), 4);
-      assert.strictEqual(getMaxStreamSymbols({ MAX_CONCURRENT_TABS: '4', MAX_STREAM_SYMBOLS: '6' }), 4);
-      assert.strictEqual(getMaxStreamSymbols({ MAX_CONCURRENT_TABS: '2', MAX_STREAM_SYMBOLS: '4' }), 2);
+      assert.strictEqual(getMaxConcurrentTabs({ capture: { maxConcurrentTabs: 3 } }), 3);
+      assert.strictEqual(getMaxConcurrentTabs({ capture: { maxConcurrentTabs: 9 } }), 4);
+      assert.strictEqual(getMaxStreamSymbols({ stream: { maxStreamSymbols: 6 } }), 4);
+      assert.strictEqual(
+        getMaxStreamSymbols({ capture: { maxConcurrentTabs: 2 }, stream: { maxStreamSymbols: 4 } }),
+        4
+      );
+      assert.strictEqual(
+        getMaxStreamSymbols({ capture: { maxConcurrentTabs: 4 }, stream: { maxStreamSymbols: 2 } }),
+        2
+      );
     });
 
     it('enableHeavyResourceBlocking harus memblokir image, font, media dan meneruskan document/script', async () => {

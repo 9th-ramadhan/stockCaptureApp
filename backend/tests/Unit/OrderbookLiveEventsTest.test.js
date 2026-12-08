@@ -21,6 +21,7 @@ import {
   extractOrderbookOnly,
 } from '../../src/services/orderbookScraperService.js';
 import * as puppeteerFacade from '../../src/services/puppeteerService.js';
+import { captureConfig } from '../../src/config/captureConfig.js';
 
 describe('OrderbookLiveEventsTest (Unit)', () => {
   afterEach(() => {
@@ -282,11 +283,11 @@ describe('OrderbookLiveEventsTest (Unit)', () => {
     }
   });
 
-  it('handleWebSocketFrame harus mengklasifikasikan frame binary opcode=2 dan mencetak log diagnostik saat DEBUG_WS=true', () => {
-    const prevDebug = process.env.DEBUG_WS;
+  it('handleWebSocketFrame harus mengklasifikasikan frame binary opcode=2 dan mencetak log diagnostik saat captureConfig.debug.ws=true', () => {
+    const prevDebug = captureConfig.debug.ws;
     const origLog = console.log;
     const logs = [];
-    process.env.DEBUG_WS = 'true';
+    captureConfig.debug.ws = true;
     console.log = (...args) => logs.push(args.join(' '));
 
     try {
@@ -298,8 +299,7 @@ describe('OrderbookLiveEventsTest (Unit)', () => {
       assert.ok(logs.some((l) => l.includes('[CDP WS BBCA]') && l.includes('BINARY_BASE64')));
     } finally {
       console.log = origLog;
-      if (prevDebug === undefined) delete process.env.DEBUG_WS;
-      else process.env.DEBUG_WS = prevDebug;
+      captureConfig.debug.ws = prevDebug;
     }
   });
 
