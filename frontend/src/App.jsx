@@ -1,15 +1,17 @@
 import { useState } from 'react';
-import { Activity, BarChart3, History } from 'lucide-react';
+import { Activity, ArrowLeftRight, BarChart3, History } from 'lucide-react';
 import { useOrderbookStream } from './hooks/useOrderbookStream.js';
 import LiveOrderbookTab from './components/LiveOrderbookTab.jsx';
 import BrokerSummaryTab from './components/BrokerSummaryTab.jsx';
 import OrderbookHistoryTab from './components/OrderbookHistoryTab.jsx';
+import TradingTab from './components/TradingTab.jsx';
 import './App.css';
 
 const TABS = [
   { id: 'live', label: 'Live Orderbook', icon: Activity },
   { id: 'broksum', label: 'Broker Summary', icon: BarChart3 },
   { id: 'history', label: 'Riwayat & Ringkasan Orderbook', icon: History },
+  { id: 'trade', label: 'Trading Stockbit', icon: ArrowLeftRight },
 ];
 
 export default function App() {
@@ -61,6 +63,7 @@ export default function App() {
         )}
         {activeTab === 'broksum' && <BrokerSummaryTab />}
         {activeTab === 'history' && <OrderbookHistoryTab />}
+        {activeTab === 'trade' && <TradingTab />}
       </main>
     </div>
   );

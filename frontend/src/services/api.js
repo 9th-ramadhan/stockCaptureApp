@@ -118,3 +118,100 @@ export async function finalizeOrderbookStaging({ truncateAfterCommit = true } = 
   });
   return data?.data ?? data;
 }
+
+/**
+ * Mengambil status akun trading Stockbit saat ini (VIRTUAL / REAL / UNKNOWN)
+ */
+export async function getTradeAccountStatus() {
+  const { data } = await apiClient.get('/trade/account');
+  return data?.data ?? data;
+}
+
+/**
+ * Mengubah tipe akun trading Stockbit secara eksplisit (hanya atas perintah user)
+ */
+export async function switchTradeAccount(accountType) {
+  const { data } = await apiClient.post('/trade/account/switch', { accountType });
+  return data?.data ?? data;
+}
+
+/**
+ * Mengambil saldo trading dan daftar portofolio saham (+ opsional daftar order aktif)
+ */
+export async function getTradePortfolio({ includeOrders = false } = {}) {
+  const { data } = await apiClient.get('/trade/portfolio', {
+    params: { includeOrders: includeOrders ? 'true' : 'false' },
+  });
+  return data?.data ?? data;
+}
+
+/**
+ * Mengambil daftar order aktif/tercatat dari Stockbit (/trade/order)
+ */
+export async function getTradeOrders({ sync = false, importUnmatched = true, expectedAccountType = null } = {}) {
+  const params = {
+    sync: sync ? 'true' : 'false',
+    importUnmatched: importUnmatched ? 'true' : 'false',
+  };
+  if (expectedAccountType) params.expectedAccountType = expectedAccountType;
+  const { data } = await apiClient.get('/trade/orders', { params });
+  return data?.data ?? data;
+}
+
+/**
+ * Sinkronisasi status order Stockbit (/trade/order) ke tabel MySQL trade_orders
+ */
+export async function syncTradeOrders({ importUnmatched = true, expectedAccountType = null } = {}) {
+  const payload = { importUnmatched };
+  if (expectedAccountType) payload.expectedAccountType = expectedAccountType;
+  const { data } = await apiClient.post('/trade/orders/sync', payload);
+  return data?.data ?? data;
+}
+
+/**
+ * Mengirim atau mensimulasikan order BELI saham ke Stockbit
+ */
+export async function executeBuyOrder(payload) {
+  const { data } = await apiClient.post('/trade/buy', payload);
+  return data?.data ?? data;
+}
+
+/**
+ * Mengirim atau mensimulasikan order JUAL saham yang dimiliki di portofolio
+ */
+export async function executeSellOrder(payload) {
+  const { data } = await apiClient.post('/trade/sell', payload);
+  return data?.data ?? data;
+}
+
+/**
+ * Mengubah harga/lot (AMEND) order aktif di Stockbit
+ */
+export async function amendTradeOrder(orderId, payload) {
+  const { data } = await apiClient.patch(`/trade/orders/${encodeURIComponent(orderId)}`, payload);
+  return data?.data ?? data;
+}
+
+/**
+ * Membatalkan (CANCEL) order aktif di Stockbit
+ */
+export async function cancelTradeOrder(orderId, payload = {}) {
+  const { data } = await apiClient.post(`/trade/orders/${encodeURIComponent(orderId)}/cancel`, payload);
+  return data?.data ?? data;
+}
+
+/**
+ * Mengambil riwayat order lokal dari MySQL trade_orders
+ */
+export async function getTradeHistory({ stockCode = '', side = '', accountType = '', status = '', limit = 50, offset = 0 } = {}) {
+  const params = { limit, offset };
+  if (stockCode) params.stockCode = stockCode;
+  if (side) params.side = side;
+  if (accountType) params.accountType = accountType;
+  if (status) params.status = status;
+  const { data } = await apiClient.get('/trade/history', { params });
+  return {
+    rows: data?.data ?? [],
+    count: data?.count ?? 0,
+  };
+}
