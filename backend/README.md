@@ -114,6 +114,7 @@ backend/
 │   ├── 02_alter_realtime_support.sql    # Migrasi incremental (market_session & index)
 │   ├── 03_staging_and_summary.sql       # Migrasi tabel staging Orderbook & ringkasan sesi
 │   ├── 04_trade_orders.sql              # Migrasi tabel log riwayat order beli/jual saham
+│   ├── 05_trade_order_sync.sql          # Migrasi kolom sinkronisasi status order (`lot_done`, `fee`, `synced_at`)
 │   ├── backup.js                        # Backup SQL dump via mysqldump (`npm run db:backup`)
 │   ├── fresh.js                         # Backup SQL + DROP + migrate ulang (`npm run db:fresh`)
 │   ├── migrate.js                       # Runner migrasi otomatis
@@ -789,7 +790,8 @@ Service di [stockbitTradeService.js](file:///d:/UserData/user/Code/stockCaptureA
 - **`GET /trade/account`:** Membaca status akun trading aktif saat ini (`VIRTUAL` / `REAL`) beserta saldo, nilai investasi, dan ekuitas tanpa mengubah jenis akun.
 - **`POST /trade/account/switch`:** Mengubah jenis akun (`{ "accountType": "VIRTUAL" | "REAL" }`) **hanya** ketika diminta secara eksplisit.
 - **`GET /trade/portfolio`:** Membaca daftar kepemilikan saham (`holdings`, `balanceLot`, `availableLot`, P/L) dan status akun aktif (`?includeOrders=true` opsional untuk ikut mengambil daftar order).
-- **`GET /trade/orders`:** Mengambil daftar order aktif/riwayat hari ini dari `https://stockbit.com/trade/order`.
+- **`GET /trade/orders`:** Mengambil daftar order aktif/riwayat hari ini dari `https://stockbit.com/trade/order` (tambahkan `?sync=true` untuk langsung menyinkronkan ke `trade_orders`).
+- **`POST /trade/orders/sync`:** Menyinkronkan status order terbaru (`OPEN`, `PARTIAL`, `MATCH`, `REJECTED`, `WITHDRAWN`, `lot_done`, `lot_open`, `price_average`, `amount_matched`, `fee`) dari `/trade/order` Stockbit ke tabel lokal `trade_orders` secara transaksional & idempoten (`{ "importUnmatched": true, "expectedAccountType": "VIRTUAL" }`).
 - **`PATCH /trade/orders/:orderId`** *(atau `POST /trade/orders/:orderId/amend`)*: Mengubah (`Amend`) harga (`price`) dan/atau jumlah lot (`lot`) pada order yang masih berstatus `OPEN` / `PARTIAL` di `https://stockbit.com/trade/order` (mendukung `"dryRun": true`).
   ```json
   {
@@ -820,7 +822,7 @@ Service di [stockbitTradeService.js](file:///d:/UserData/user/Code/stockCaptureA
     "expectedAccountType": "VIRTUAL"
   }
   ```
-- **`GET /trade/history`:** Mengambil riwayat eksekusi order lokal dari tabel MySQL `trade_orders` (`?stockCode=AXIO&side=BUY&accountType=VIRTUAL&limit=50&offset=0`).
+- **`GET /trade/history`:** Mengambil riwayat eksekusi order lokal dari tabel MySQL `trade_orders` (`?stockCode=AXIO&side=BUY&accountType=VIRTUAL&status=MATCH&limit=50&offset=0`).
 
 ---
 

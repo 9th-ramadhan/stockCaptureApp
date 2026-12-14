@@ -136,6 +136,7 @@ export {
   switchTradingAccount,
   getTradingPortfolio,
   getTradingOrders,
+  syncTradingOrders,
   executeBuyOrder,
   executeSellOrder,
   executeAmendOrder,

@@ -125,4 +125,30 @@ describe('TradeApiTest (Feature)', () => {
     });
     assert.strictEqual(badCancelPost.status, 400);
   });
+
+  it('POST /api/trade/orders/sync harus menolak expectedAccountType invalid dengan HTTP 400', async () => {
+    const res = await fetch(`${baseUrl}/api/trade/orders/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedAccountType: 'DEMO' }),
+    });
+    assert.strictEqual(res.status, 400);
+    const json = await res.json();
+    assert.strictEqual(json.status, 'error');
+    assert.strictEqual(json.requiresLogin, false);
+  });
+
+  it('GET /api/trade/history?status=SUBMITTED harus mengembalikan 200 dengan kolom hasil sinkronisasi', async () => {
+    const res = await fetch(`${baseUrl}/api/trade/history?status=SUBMITTED&limit=5`);
+    assert.strictEqual(res.status, 200);
+    const json = await res.json();
+    assert.strictEqual(json.status, 'success');
+    assert.ok(Array.isArray(json.data));
+    if (json.data.length > 0) {
+      assert.ok('lot_done' in json.data[0]);
+      assert.ok('price_average' in json.data[0]);
+      assert.ok('fee' in json.data[0]);
+      assert.ok('synced_at' in json.data[0]);
+    }
+  });
 });

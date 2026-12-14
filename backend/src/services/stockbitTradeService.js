@@ -1,4 +1,8 @@
-import { saveTradeOrder, updateTradeOrderByStockbitId } from '../models/tradeModel.js';
+import {
+  saveTradeOrder,
+  updateTradeOrderByStockbitId,
+  reconcileOrdersWithDatabase,
+} from '../models/tradeModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import {
   openBrowserSession,
@@ -1503,6 +1507,54 @@ export async function getTradingOrders({ headless = true, _deps = {} } = {}) {
 
 
 
+
+/**
+ * Menyinkronkan status order terbaru dari `https://stockbit.com/trade/order` ke tabel lokal `trade_orders`
+ * tanpa mengubah jenis akun trading aktif.
+ *
+ * @param {Object} [options={}]
+ * @param {boolean} [options.importUnmatched=true]
+ * @param {'VIRTUAL'|'REAL'|null} [options.expectedAccountType=null]
+ * @param {boolean} [options.headless=true]
+ * @param {Object} [options._deps={}]
+ * @returns {Promise<Object>}
+ */
+export async function syncTradingOrders({
+  importUnmatched = true,
+  expectedAccountType = null,
+  headless = true,
+  _deps = {},
+} = {}) {
+  const expectedType = normalizeAccountTypeInput(expectedAccountType);
+  const {
+    getTradingOrdersFn = getTradingOrders,
+    reconcileOrdersWithDatabaseFn = reconcileOrdersWithDatabase,
+  } = _deps;
+
+  const ordersResult = await getTradingOrdersFn({ headless });
+  const accountStatus = ordersResult?.accountStatus || { accountType: 'UNKNOWN' };
+
+  checkAccountTypeGuard({
+    currentAccountType: accountStatus.accountType,
+    expectedAccountType: expectedType,
+  });
+
+  const orders = Array.isArray(ordersResult?.orders) ? ordersResult.orders : [];
+  const syncSummary = await reconcileOrdersWithDatabaseFn({
+    accountType: accountStatus.accountType,
+    stockbitOrders: orders,
+    importUnmatched: Boolean(importUnmatched),
+  });
+
+  return {
+    success: true,
+    accountStatus,
+    syncSummary,
+    orders,
+    count: orders.length,
+    syncedAt: new Date().toISOString(),
+  };
+}
 
 /**
  * Membeli saham melalui `https://stockbit.com/symbol/{SYMBOL}`.

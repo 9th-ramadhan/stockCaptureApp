@@ -3,6 +3,7 @@ import {
   switchTradingAccount,
   getTradingPortfolio,
   getTradingOrders,
+  syncTradingOrders,
   executeBuyOrder,
   executeSellOrder,
   executeAmendOrder,
@@ -85,11 +86,29 @@ export async function handleGetPortfolio(req, res, next) {
 
 /**
  * Mengambil daftar order aktif/riwayat hari ini dari Stockbit.
+ * Mendukung query `?sync=true` untuk langsung menyinkronkan ke tabel lokal `trade_orders`.
  * GET /api/trade/orders
  */
 export async function handleGetOrders(req, res, next) {
   try {
     const headless = req.query?.headless !== 'false';
+    const shouldSync = req.query?.sync === 'true';
+
+    if (shouldSync) {
+      const importUnmatched = req.query?.importUnmatched !== 'false';
+      const expectedAccountType = normalizeAccountTypeInput(req.query?.expectedAccountType);
+      const result = await syncTradingOrders({
+        importUnmatched,
+        expectedAccountType,
+        headless,
+      });
+      return res.status(200).json({
+        status: 'success',
+        message: 'Daftar order berhasil diambil dan disinkronkan ke database lokal',
+        data: result,
+      });
+    }
+
     const result = await getTradingOrders({ headless });
     return res.status(200).json({
       status: 'success',
@@ -97,6 +116,36 @@ export async function handleGetOrders(req, res, next) {
     });
   } catch (error) {
     error.customMessage = error.statusCode ? error.message : 'Gagal mengambil daftar order Stockbit';
+    next(error);
+  }
+}
+
+/**
+ * Menyinkronkan status order terbaru dari `/trade/order` Stockbit ke database lokal `trade_orders`.
+ * POST /api/trade/orders/sync
+ */
+export async function handleSyncTradeOrders(req, res, next) {
+  try {
+    const {
+      importUnmatched = true,
+      expectedAccountType = null,
+      headless = true,
+    } = req.body || {};
+
+    const normalizedExpected = normalizeAccountTypeInput(expectedAccountType);
+    const result = await syncTradingOrders({
+      importUnmatched: importUnmatched !== false,
+      expectedAccountType: normalizedExpected,
+      headless: headless !== false,
+    });
+
+    return res.status(200).json({
+      status: 'success',
+      message: `Sinkronisasi order selesai (diperbarui: ${result.syncSummary?.updatedCount ?? 0}, diimpor: ${result.syncSummary?.importedCount ?? 0})`,
+      data: result,
+    });
+  } catch (error) {
+    error.customMessage = error.statusCode ? error.message : 'Gagal menyinkronkan status order Stockbit';
     next(error);
   }
 }
@@ -211,7 +260,7 @@ export async function handleSellStock(req, res, next) {
  */
 export async function handleGetTradeHistory(req, res, next) {
   try {
-    const { stockCode = null, side = null, accountType = null, limit = 50, offset = 0 } = req.query || {};
+    const { stockCode = null, side = null, accountType = null, status = null, limit = 50, offset = 0 } = req.query || {};
 
     if (side && !['BUY', 'SELL'].includes(String(side).trim().toUpperCase())) {
       return res.status(400).json({
@@ -231,6 +280,7 @@ export async function handleGetTradeHistory(req, res, next) {
       stockCode: stockCode ? String(stockCode).trim().toUpperCase() : null,
       side: side ? String(side).trim().toUpperCase() : null,
       accountType: accountType ? String(accountType).trim().toUpperCase() : null,
+      status: status ? String(status).trim().toUpperCase() : null,
       limit: Number(limit) || 50,
       offset: Number(offset) || 0,
     });

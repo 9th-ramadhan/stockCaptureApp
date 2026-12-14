@@ -4,6 +4,7 @@ import {
   handleSwitchTradeAccount,
   handleGetPortfolio,
   handleGetOrders,
+  handleSyncTradeOrders,
   handleBuyStock,
   handleSellStock,
   handleAmendOrder,
@@ -17,9 +18,10 @@ const router = Router();
 router.get('/trade/account', handleGetTradeAccountStatus);
 router.post('/trade/account/switch', handleSwitchTradeAccount);
 
-// Portofolio kepemilikan & daftar order di Stockbit
+// Portofolio kepemilikan & daftar order di Stockbit (+ sinkronisasi ke trade_orders)
 router.get('/trade/portfolio', handleGetPortfolio);
 router.get('/trade/orders', handleGetOrders);
+router.post('/trade/orders/sync', handleSyncTradeOrders);
 
 // Eksekusi transaksi Beli (/symbol/:code) & Jual (/trade/portfolio -> tombol x)
 router.post('/trade/buy', handleBuyStock);
