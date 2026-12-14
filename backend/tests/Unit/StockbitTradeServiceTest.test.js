@@ -1,12 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_BUY_FEE_RATE,
   normalizeStockSymbol,
   normalizeOrderId,
+  normalizePriceMode,
   getIdxTickSize,
   validateOrderParams,
   validateAmendOrderParams,
   findManageableOrder,
+  resolveHakaHakiPrice,
+  validateAraArbBounds,
+  validateBuyBalanceSufficiency,
   normalizeAccountTypeInput,
   detectTradingAccountStatusFromSignals,
   checkAccountTypeGuard,
@@ -30,6 +35,7 @@ function createMockTradePage({
   placeOrderDisabled = false,
   postOrderResponse = null,
   cancelNeedsConfirm = false,
+  marketContext = {},
 } = {}) {
   let currentUrl = url;
   const listeners = new Map();
@@ -139,6 +145,19 @@ function createMockTradePage({
     },
     evaluate: async (fn, ...args) => {
       const src = fn.toString();
+      if (src.includes('badgeBestBidText')) {
+        return {
+          araText: marketContext.araText ?? (modalSide === 'BUY' ? '7,075' : '204'),
+          arbText: marketContext.arbText ?? (modalSide === 'BUY' ? '5,500' : '142'),
+          prevText: marketContext.prevText ?? (modalSide === 'BUY' ? '5,900' : '155'),
+          tradingBalanceText: marketContext.tradingBalanceText ?? '99,985,070',
+          badgeBestBidText: marketContext.badgeBestBidText ?? (modalSide === 'BUY' ? '5,800' : '151'),
+          badgeBestOfferText: marketContext.badgeBestOfferText ?? (modalSide === 'BUY' ? '5,825' : '152'),
+          orderbookBids: marketContext.orderbookBids ?? (modalSide === 'BUY' ? ['5,800', '5,775'] : ['151', '150']),
+          orderbookOffers: marketContext.orderbookOffers ?? (modalSide === 'BUY' ? ['5,825', '5,850'] : ['152', '153']),
+          virtualFormula: marketContext.virtualFormula ?? null,
+        };
+      }
       if (src.includes('localStorage.getItem')) {
         return {
           lsAccountType: localStorageData.tradingAccountType || '',
@@ -288,6 +307,7 @@ describe('StockbitTradeServiceTest (Unit)', () => {
       assert.deepStrictEqual(res, {
         symbol: 'BBCA',
         side: 'BUY',
+        priceMode: 'LIMIT',
         price: 5800,
         lot: 2,
         tickSize: 25,
@@ -630,10 +650,10 @@ describe('StockbitTradeServiceTest (Unit)', () => {
       );
 
       const priceOnly = validateAmendOrderParams({ orderId: '17925009', price: 150 });
-      assert.deepStrictEqual(priceOnly, { orderId: '17925009', price: 150, lot: null });
+      assert.deepStrictEqual(priceOnly, { orderId: '17925009', price: 150, lot: null, priceMode: 'LIMIT' });
 
       const lotOnly = validateAmendOrderParams({ orderId: '17925009', lot: 3 });
-      assert.deepStrictEqual(lotOnly, { orderId: '17925009', price: null, lot: 3 });
+      assert.deepStrictEqual(lotOnly, { orderId: '17925009', price: null, lot: 3, priceMode: 'LIMIT' });
     });
 
     it('findManageableOrder harus menerima order OPEN/PARTIAL dan menolak MATCH atau tidak ditemukan', () => {
@@ -691,7 +711,11 @@ describe('StockbitTradeServiceTest (Unit)', () => {
     };
 
     it('executeAmendOrder dryRun harus membuka modal Amend dan mengisi price/lot tanpa submit', async () => {
-      const mock = createMockTradePage({ modalSide: 'BUY', ordersPayload: sampleOrdersPayload });
+      const mock = createMockTradePage({
+        modalSide: 'BUY',
+        ordersPayload: sampleOrdersPayload,
+        marketContext: { araText: '204', arbText: '142' },
+      });
       let dbCalled = false;
 
       const res = await executeAmendOrder({
@@ -722,6 +746,7 @@ describe('StockbitTradeServiceTest (Unit)', () => {
       const mock = createMockTradePage({
         modalSide: 'BUY',
         ordersPayload: sampleOrdersPayload,
+        marketContext: { araText: '204', arbText: '142' },
         postOrderResponse: {
           status: 200,
           body: { message: 'Order amended', data: { order_id: '17925099', status: 'OPEN' } },
@@ -815,6 +840,207 @@ describe('StockbitTradeServiceTest (Unit)', () => {
         (err) => err.statusCode === 422 && err.code === 'ORDER_NOT_CANCELLABLE'
       );
       assert.ok(!mock.clicks.some((c) => c.startsWith('row-cancel:')));
+    });
+  });
+
+  describe('normalizePriceMode(), resolveHakaHakiPrice(), validateAraArbBounds(), & validateBuyBalanceSufficiency()', () => {
+    it('normalizePriceMode harus mendukung LIMIT (default), HAKA, HAKI dan menolak nilai invalid (400)', () => {
+      assert.strictEqual(normalizePriceMode(undefined), 'LIMIT');
+      assert.strictEqual(normalizePriceMode(''), 'LIMIT');
+      assert.strictEqual(normalizePriceMode('haka'), 'HAKA');
+      assert.strictEqual(normalizePriceMode('HAKI'), 'HAKI');
+      assert.throws(
+        () => normalizePriceMode('MARKET'),
+        (err) => err.statusCode === 400 && err.code === 'INVALID_PRICE_MODE'
+      );
+    });
+
+    it('resolveHakaHakiPrice harus mengambil Best Offer untuk HAKA dan Best Bid untuk HAKI', () => {
+      const ctx = {
+        badgeBestBid: 5800,
+        badgeBestOffer: 5825,
+        orderbookBids: [5800, 5775],
+        orderbookOffers: [5825, 5850],
+      };
+
+      const haka = resolveHakaHakiPrice({ priceMode: 'HAKA', marketContext: ctx, side: 'BUY', symbol: 'BBCA' });
+      assert.strictEqual(haka.resolvedPrice, 5825);
+      assert.strictEqual(haka.source, 'MODAL_BADGE_OFFER');
+
+      const haki = resolveHakaHakiPrice({ priceMode: 'HAKI', marketContext: ctx, side: 'SELL', symbol: 'BBCA' });
+      assert.strictEqual(haki.resolvedPrice, 5800);
+      assert.strictEqual(haki.source, 'MODAL_BADGE_BID');
+
+      assert.throws(
+        () => resolveHakaHakiPrice({ priceMode: 'HAKA', marketContext: { orderbookBids: [5800] }, symbol: 'BBCA' }),
+        (err) => err.statusCode === 422 && err.code === 'HAKA_PRICE_UNAVAILABLE'
+      );
+
+      assert.throws(
+        () => resolveHakaHakiPrice({ priceMode: 'HAKI', marketContext: { orderbookOffers: [5825] }, symbol: 'BBCA' }),
+        (err) => err.statusCode === 422 && err.code === 'HAKI_PRICE_UNAVAILABLE'
+      );
+    });
+
+    it('validateAraArbBounds harus menolak harga di atas ARA atau di bawah ARB kecuali skipAraArbCheck=true', () => {
+      assert.throws(
+        () => validateAraArbBounds({ price: 7100, ara: 7075, arb: 5500, symbol: 'BBCA' }),
+        (err) => err.statusCode === 422 && err.code === 'PRICE_ABOVE_ARA'
+      );
+
+      assert.throws(
+        () => validateAraArbBounds({ price: 5475, ara: 7075, arb: 5500, symbol: 'BBCA' }),
+        (err) => err.statusCode === 422 && err.code === 'PRICE_BELOW_ARB'
+      );
+
+      const valid = validateAraArbBounds({ price: 5800, ara: 7075, arb: 5500, symbol: 'BBCA' });
+      assert.strictEqual(valid.checked, true);
+      assert.strictEqual(valid.valid, true);
+
+      const skipped = validateAraArbBounds({ price: 9000, ara: 7075, arb: 5500, skipAraArbCheck: true });
+      assert.strictEqual(skipped.checked, false);
+    });
+
+    it('validateBuyBalanceSufficiency harus menolak jika saldo kurang beserta shortfall & maxAffordableLot', () => {
+      assert.throws(
+        () =>
+          validateBuyBalanceSufficiency({
+            price: 5800,
+            lot: 10,
+            tradingBalance: 5000000,
+            buyFeeRate: DEFAULT_BUY_FEE_RATE,
+            symbol: 'BBCA',
+          }),
+        (err) =>
+          err.statusCode === 422 &&
+          err.code === 'INSUFFICIENT_BALANCE' &&
+          err.details.maxAffordableLot === 8 &&
+          err.details.shortfall > 0
+      );
+
+      const ok = validateBuyBalanceSufficiency({
+        price: 5800,
+        lot: 5,
+        tradingBalance: 5000000,
+        buyFeeRate: DEFAULT_BUY_FEE_RATE,
+        symbol: 'BBCA',
+      });
+      assert.strictEqual(ok.checked, true);
+      assert.strictEqual(ok.sufficient, true);
+      assert.strictEqual(ok.maxAffordableLot, 8);
+    });
+
+    it('executeBuyOrder dengan priceMode HAKA harus mengambil Best Offer tanpa input price manual', async () => {
+      const mock = createMockTradePage({
+        modalSide: 'BUY',
+        marketContext: {
+          araText: '7,075',
+          arbText: '5,500',
+          tradingBalanceText: '99,985,070',
+          badgeBestBidText: '5,800',
+          badgeBestOfferText: '5,825',
+        },
+      });
+
+      const res = await executeBuyOrder({
+        symbol: 'BBCA',
+        lot: 2,
+        priceMode: 'HAKA',
+        dryRun: true,
+        _deps: {
+          openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+          setupScraperPageFn: async () => mock.page,
+          closeBrowserSessionFn: async () => {},
+        },
+      });
+
+      assert.strictEqual(res.priceResolution.priceMode, 'HAKA');
+      assert.strictEqual(res.priceResolution.resolvedPrice, 5825);
+      assert.strictEqual(res.appliedForm.price, 5825);
+      assert.strictEqual(res.marketBounds.ara, 7075);
+      assert.strictEqual(res.marketBounds.arb, 5500);
+      assert.strictEqual(res.balanceCheck.sufficient, true);
+    });
+
+    it('executeSellOrder dengan priceMode HAKI harus mengambil Best Bid tanpa input price manual', async () => {
+      const mock = createMockTradePage({
+        modalSide: 'SELL',
+        availableLot: 3,
+        portfolioPayload: {
+          data: {
+            trading_balance: 99985070,
+            result: [{ symbol: 'AXIO', available_lot: 3, balance_lot: 3, price: { market: 152, average: 149 } }],
+          },
+        },
+        marketContext: {
+          araText: '204',
+          arbText: '142',
+          badgeBestBidText: '151',
+          badgeBestOfferText: '152',
+        },
+      });
+
+      const res = await executeSellOrder({
+        symbol: 'AXIO',
+        lot: 1,
+        priceMode: 'HAKI',
+        dryRun: true,
+        _deps: {
+          openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+          setupScraperPageFn: async () => mock.page,
+          closeBrowserSessionFn: async () => {},
+        },
+      });
+
+      assert.strictEqual(res.priceResolution.priceMode, 'HAKI');
+      assert.strictEqual(res.priceResolution.resolvedPrice, 151);
+      assert.strictEqual(res.appliedForm.price, 151);
+      assert.strictEqual(res.marketBounds.ara, 204);
+      assert.strictEqual(res.marketBounds.arb, 142);
+    });
+
+    it('executeBuyOrder harus menolak harga di atas ARA dan saldo tidak cukup sebelum klik Place Order', async () => {
+      const araMock = createMockTradePage({
+        modalSide: 'BUY',
+        marketContext: { araText: '7,075', arbText: '5,500', tradingBalanceText: '99,985,070' },
+      });
+
+      await assert.rejects(
+        () =>
+          executeBuyOrder({
+            symbol: 'BBCA',
+            price: 7200,
+            lot: 1,
+            _deps: {
+              openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+              setupScraperPageFn: async () => araMock.page,
+              closeBrowserSessionFn: async () => {},
+            },
+          }),
+        (err) => err.statusCode === 422 && err.code === 'PRICE_ABOVE_ARA'
+      );
+      assert.ok(!araMock.clicks.includes('place-order'));
+
+      const balanceMock = createMockTradePage({
+        modalSide: 'BUY',
+        marketContext: { araText: '7,075', arbText: '5,500', tradingBalanceText: '500,000' },
+      });
+
+      await assert.rejects(
+        () =>
+          executeBuyOrder({
+            symbol: 'BBCA',
+            price: 5800,
+            lot: 5,
+            _deps: {
+              openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+              setupScraperPageFn: async () => balanceMock.page,
+              closeBrowserSessionFn: async () => {},
+            },
+          }),
+        (err) => err.statusCode === 422 && err.code === 'INSUFFICIENT_BALANCE'
+      );
+      assert.ok(!balanceMock.clicks.includes('place-order'));
     });
   });
 });

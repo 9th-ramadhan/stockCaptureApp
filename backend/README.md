@@ -802,21 +802,23 @@ Service di [stockbitTradeService.js](file:///d:/UserData/user/Code/stockCaptureA
   }
   ```
 - **`DELETE /trade/orders/:orderId`** *(atau `POST /trade/orders/:orderId/cancel`)*: Membatalkan (`Cancel` / `Withdraw`) order yang masih berstatus `OPEN` / `PARTIAL` di `https://stockbit.com/trade/order` (mendukung `"dryRun": true`).
-- **`POST /trade/buy`:** Membuka `https://stockbit.com/symbol/{symbol}`, membuka modal pembelian (`[data-cy="company-buy-button"]`), mengatur `price` & `lot`, lalu mengeksekusi (atau simulasi dengan `"dryRun": true`).
+- **`POST /trade/buy`:** Membuka `https://stockbit.com/symbol/{symbol}`, membuka modal pembelian (`[data-cy="company-buy-button"]`), memvalidasi rentang harga **ARA/ARB** dan kecukupan **Trading Balance (+ fee)**, mendukung mode harga **`LIMIT` / `HAKA` (Best Offer) / `HAKI` (Best Bid)** (pada mode `HAKA`/`HAKI`, `price` boleh dikosongkan), lalu mengeksekusi atau simulasi (`"dryRun": true`).
   ```json
   {
     "symbol": "BBCA",
-    "price": 5800,
+    "priceMode": "HAKA",
     "lot": 1,
     "dryRun": true,
-    "expectedAccountType": "VIRTUAL"
+    "expectedAccountType": "VIRTUAL",
+    "skipAraArbCheck": false,
+    "skipBalanceCheck": false
   }
   ```
-- **`POST /trade/sell`:** Membuka `https://stockbit.com/trade/portfolio`, memvalidasi bahwa emiten sudah dimiliki (`lot <= availableLot`), mengklik tombol `x` (`[data-cy="porto-list-button-close"]`) pada baris emiten tersebut, lalu mengatur `lot` & `price`.
+- **`POST /trade/sell`:** Membuka `https://stockbit.com/trade/portfolio`, memvalidasi bahwa emiten sudah dimiliki (`lot <= availableLot`), memvalidasi rentang harga **ARA/ARB**, mengklik tombol `x` (`[data-cy="porto-list-button-close"]`) pada baris emiten tersebut, mendukung `priceMode` (`LIMIT` / `HAKA` / `HAKI`), lalu mengatur `lot` & `price`.
   ```json
   {
     "symbol": "AXIO",
-    "price": 155,
+    "priceMode": "HAKI",
     "lot": 1,
     "dryRun": true,
     "expectedAccountType": "VIRTUAL"

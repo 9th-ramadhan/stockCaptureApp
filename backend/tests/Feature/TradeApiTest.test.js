@@ -151,4 +151,20 @@ describe('TradeApiTest (Feature)', () => {
       assert.ok('synced_at' in json.data[0]);
     }
   });
+
+  it('POST /api/trade/buy dan PATCH /api/trade/orders/:orderId harus menolak priceMode invalid dengan HTTP 400', async () => {
+    const badBuyMode = await fetch(`${baseUrl}/api/trade/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'BBCA', lot: 1, priceMode: 'MARKET' }),
+    });
+    assert.strictEqual(badBuyMode.status, 400);
+
+    const badAmendMode = await fetch(`${baseUrl}/api/trade/orders/17925009`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ priceMode: 'AUTO' }),
+    });
+    assert.strictEqual(badAmendMode.status, 400);
+  });
 });

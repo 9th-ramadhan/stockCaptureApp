@@ -158,12 +158,15 @@ export async function handleBuyStock(req, res, next) {
   try {
     const {
       symbol,
-      price,
+      price = null,
       lot,
+      priceMode = 'LIMIT',
       dryRun = false,
       switchAccountTo = null,
       expectedAccountType = null,
       allowNonStandardTick = false,
+      skipAraArbCheck = false,
+      skipBalanceCheck = false,
       headless = true,
     } = req.body || {};
 
@@ -173,6 +176,7 @@ export async function handleBuyStock(req, res, next) {
       price,
       lot,
       side: 'BUY',
+      priceMode,
       allowNonStandardTick: Boolean(allowNonStandardTick),
     });
     const normalizedSwitch = normalizeAccountTypeInput(switchAccountTo);
@@ -182,10 +186,13 @@ export async function handleBuyStock(req, res, next) {
       symbol,
       price,
       lot,
+      priceMode,
       dryRun: Boolean(dryRun),
       switchAccountTo: normalizedSwitch,
       expectedAccountType: normalizedExpected,
       allowNonStandardTick: Boolean(allowNonStandardTick),
+      skipAraArbCheck: Boolean(skipAraArbCheck),
+      skipBalanceCheck: Boolean(skipBalanceCheck),
       headless: headless !== false,
     });
 
@@ -210,12 +217,14 @@ export async function handleSellStock(req, res, next) {
   try {
     const {
       symbol,
-      price,
+      price = null,
       lot,
+      priceMode = 'LIMIT',
       dryRun = false,
       switchAccountTo = null,
       expectedAccountType = null,
       allowNonStandardTick = false,
+      skipAraArbCheck = false,
       headless = true,
     } = req.body || {};
 
@@ -225,6 +234,7 @@ export async function handleSellStock(req, res, next) {
       price,
       lot,
       side: 'SELL',
+      priceMode,
       allowNonStandardTick: Boolean(allowNonStandardTick),
     });
     const normalizedSwitch = normalizeAccountTypeInput(switchAccountTo);
@@ -234,10 +244,12 @@ export async function handleSellStock(req, res, next) {
       symbol,
       price,
       lot,
+      priceMode,
       dryRun: Boolean(dryRun),
       switchAccountTo: normalizedSwitch,
       expectedAccountType: normalizedExpected,
       allowNonStandardTick: Boolean(allowNonStandardTick),
+      skipAraArbCheck: Boolean(skipAraArbCheck),
       headless: headless !== false,
     });
 
@@ -306,10 +318,13 @@ export async function handleAmendOrder(req, res, next) {
     const {
       price = null,
       lot = null,
+      priceMode = 'LIMIT',
       dryRun = false,
       switchAccountTo = null,
       expectedAccountType = null,
       allowNonStandardTick = false,
+      skipAraArbCheck = false,
+      skipBalanceCheck = false,
       headless = true,
     } = req.body || {};
 
@@ -317,6 +332,7 @@ export async function handleAmendOrder(req, res, next) {
       orderId,
       price,
       lot,
+      priceMode,
       allowNonStandardTick: Boolean(allowNonStandardTick),
     });
     const normalizedSwitch = normalizeAccountTypeInput(switchAccountTo);
@@ -326,10 +342,13 @@ export async function handleAmendOrder(req, res, next) {
       orderId,
       price,
       lot,
+      priceMode,
       dryRun: Boolean(dryRun),
       switchAccountTo: normalizedSwitch,
       expectedAccountType: normalizedExpected,
       allowNonStandardTick: Boolean(allowNonStandardTick),
+      skipAraArbCheck: Boolean(skipAraArbCheck),
+      skipBalanceCheck: Boolean(skipBalanceCheck),
       headless: headless !== false,
     });
 

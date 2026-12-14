@@ -107,23 +107,52 @@ export function getIdxTickSize(price) {
   return 25;
 }
 
+export const DEFAULT_BUY_FEE_RATE = 0.0015;
+
 /**
- * Memvalidasi parameter order jual/beli (symbol, side, price, lot, dan fraksi harga BEI).
+ * Menormalisasi mode harga order:
+ * - 'LIMIT' (default): harga ditentukan manual via `price`.
+ * - 'HAKA' (Hajar Kanan): otomatis menggunakan Best Offer (antrean jual terendah).
+ * - 'HAKI' (Hajar Kiri): otomatis menggunakan Best Bid (antrean beli tertinggi).
+ *
+ * @param {unknown} value
+ * @returns {'LIMIT'|'HAKA'|'HAKI'}
+ */
+export function normalizePriceMode(value) {
+  if (value === null || value === undefined || String(value).trim() === '') {
+    return 'LIMIT';
+  }
+  const normalized = String(value).trim().toUpperCase();
+  if (normalized === 'LIMIT' || normalized === 'HAKA' || normalized === 'HAKI') {
+    return normalized;
+  }
+  throw createHttpError(
+    `Mode harga (priceMode) tidak valid: "${value}". Gunakan LIMIT, HAKA, atau HAKI.`,
+    400,
+    'INVALID_PRICE_MODE'
+  );
+}
+
+/**
+ * Memvalidasi parameter order jual/beli (symbol, side, priceMode, price, lot, dan fraksi harga BEI).
+ * Jika priceMode adalah HAKA atau HAKI, parameter `price` bersifat opsional karena akan diambil dari Best Offer/Bid.
  *
  * @param {Object} params
  * @param {string} params.symbol
- * @param {number|string} params.price
+ * @param {number|string|null} [params.price=null]
  * @param {number|string} params.lot
  * @param {'BUY'|'SELL'} params.side
+ * @param {'LIMIT'|'HAKA'|'HAKI'|null} [params.priceMode='LIMIT']
  * @param {boolean} [params.allowNonStandardTick=false]
  * @param {number|null} [params.stepSize=null]
- * @returns {{ symbol: string, side: 'BUY'|'SELL', price: number, lot: number, tickSize: number, estimatedGrossAmount: number }}
+ * @returns {{ symbol: string, side: 'BUY'|'SELL', priceMode: 'LIMIT'|'HAKA'|'HAKI', price: number|null, lot: number, tickSize: number|null, estimatedGrossAmount: number|null }}
  */
 export function validateOrderParams({
   symbol,
-  price,
+  price = null,
   lot,
   side,
+  priceMode = 'LIMIT',
   allowNonStandardTick = false,
   stepSize = null,
 }) {
@@ -133,14 +162,29 @@ export function validateOrderParams({
     throw createHttpError('Tipe transaksi (side) harus BUY atau SELL.', 400, 'INVALID_SIDE');
   }
 
-  const parsedPrice = Number(price);
-  if (!Number.isInteger(parsedPrice) || parsedPrice < 1) {
-    throw createHttpError('Harga saham (price) harus berupa bilangan bulat positif >= 1.', 400, 'INVALID_PRICE');
-  }
+  const normalizedPriceMode = normalizePriceMode(priceMode);
 
   const parsedLot = Number(lot);
   if (!Number.isInteger(parsedLot) || parsedLot < 1) {
     throw createHttpError('Jumlah lot harus berupa bilangan bulat positif >= 1.', 400, 'INVALID_LOT');
+  }
+
+  const hasExplicitPrice = price !== null && price !== undefined && String(price).trim() !== '';
+  if (normalizedPriceMode !== 'LIMIT' && !hasExplicitPrice) {
+    return {
+      symbol: normalizedSymbol,
+      side: normalizedSide,
+      priceMode: normalizedPriceMode,
+      price: null,
+      lot: parsedLot,
+      tickSize: null,
+      estimatedGrossAmount: null,
+    };
+  }
+
+  const parsedPrice = Number(price);
+  if (!Number.isInteger(parsedPrice) || parsedPrice < 1) {
+    throw createHttpError('Harga saham (price) harus berupa bilangan bulat positif >= 1.', 400, 'INVALID_PRICE');
   }
 
   const resolvedTick =
@@ -162,10 +206,221 @@ export function validateOrderParams({
   return {
     symbol: normalizedSymbol,
     side: normalizedSide,
+    priceMode: normalizedPriceMode,
     price: parsedPrice,
     lot: parsedLot,
     tickSize: resolvedTick,
     estimatedGrossAmount: parsedPrice * parsedLot * 100,
+  };
+}
+
+/**
+ * Menyelesaikan harga eksekusi berdasarkan mode harga (`LIMIT`, `HAKA`, atau `HAKI`).
+ *
+ * @param {Object} params
+ * @param {'LIMIT'|'HAKA'|'HAKI'} [params.priceMode='LIMIT']
+ * @param {number|null} [params.explicitPrice=null]
+ * @param {Object} [params.marketContext={}]
+ * @param {'BUY'|'SELL'} [params.side='BUY']
+ * @param {string} [params.symbol='']
+ * @returns {{ priceMode: 'LIMIT'|'HAKA'|'HAKI', resolvedPrice: number, bestBid: number|null, bestOffer: number|null, source: string }}
+ */
+export function resolveHakaHakiPrice({
+  priceMode = 'LIMIT',
+  explicitPrice = null,
+  marketContext = {},
+  side = 'BUY',
+  symbol = '',
+} = {}) {
+  const mode = normalizePriceMode(priceMode);
+  const bids = Array.isArray(marketContext?.orderbookBids)
+    ? marketContext.orderbookBids.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+  const offers = Array.isArray(marketContext?.orderbookOffers)
+    ? marketContext.orderbookOffers.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+
+  const badgeBid = Number(marketContext?.badgeBestBid);
+  const badgeOffer = Number(marketContext?.badgeBestOffer);
+  const bestBid =
+    Number.isFinite(badgeBid) && badgeBid > 0 ? Math.round(badgeBid) : bids.length > 0 ? Math.round(Math.max(...bids)) : null;
+  const bestOffer =
+    Number.isFinite(badgeOffer) && badgeOffer > 0
+      ? Math.round(badgeOffer)
+      : offers.length > 0
+        ? Math.round(Math.min(...offers))
+        : null;
+
+  if (mode === 'LIMIT') {
+    return {
+      priceMode: 'LIMIT',
+      resolvedPrice: explicitPrice,
+      bestBid,
+      bestOffer,
+      source: 'EXPLICIT',
+    };
+  }
+
+  if (mode === 'HAKA') {
+    if (!bestOffer || bestOffer <= 0) {
+      throw createHttpError(
+        `Harga Best Offer untuk mode HAKA pada ${symbol || 'emiten'} tidak tersedia di orderbook saat ini (antrean Offer kosong).`,
+        422,
+        'HAKA_PRICE_UNAVAILABLE',
+        { symbol, side, bestBid, bestOffer }
+      );
+    }
+    return {
+      priceMode: 'HAKA',
+      resolvedPrice: bestOffer,
+      bestBid,
+      bestOffer,
+      source: Number.isFinite(badgeOffer) && badgeOffer > 0 ? 'MODAL_BADGE_OFFER' : 'ORDERBOOK_BEST_OFFER',
+    };
+  }
+
+  if (!bestBid || bestBid <= 0) {
+    throw createHttpError(
+      `Harga Best Bid untuk mode HAKI pada ${symbol || 'emiten'} tidak tersedia di orderbook saat ini (antrean Bid kosong).`,
+      422,
+      'HAKI_PRICE_UNAVAILABLE',
+      { symbol, side, bestBid, bestOffer }
+    );
+  }
+
+  return {
+    priceMode: 'HAKI',
+    resolvedPrice: bestBid,
+    bestBid,
+    bestOffer,
+    source: Number.isFinite(badgeBid) && badgeBid > 0 ? 'MODAL_BADGE_BID' : 'ORDERBOOK_BEST_BID',
+  };
+}
+
+/**
+ * Memvalidasi apakah harga order berada di dalam batas Auto Rejection Atas (ARA) dan Bawah (ARB).
+ *
+ * @param {Object} params
+ * @param {number} params.price
+ * @param {number|null} [params.ara=null]
+ * @param {number|null} [params.arb=null]
+ * @param {string} [params.symbol='']
+ * @param {boolean} [params.skipAraArbCheck=false]
+ * @returns {{ checked: boolean, valid: boolean, ara: number|null, arb: number|null }}
+ */
+export function validateAraArbBounds({
+  price,
+  ara = null,
+  arb = null,
+  symbol = '',
+  skipAraArbCheck = false,
+} = {}) {
+  const numAra = ara !== null && ara !== undefined && Number.isFinite(Number(ara)) && Number(ara) > 0 ? Math.round(Number(ara)) : null;
+  const numArb = arb !== null && arb !== undefined && Number.isFinite(Number(arb)) && Number(arb) > 0 ? Math.round(Number(arb)) : null;
+
+  if (skipAraArbCheck || (numAra === null && numArb === null)) {
+    return { checked: false, valid: true, ara: numAra, arb: numArb };
+  }
+
+  const numPrice = Math.round(Number(price));
+  if (numAra !== null && numPrice > numAra) {
+    throw createHttpError(
+      `Harga ${numPrice} untuk ${symbol || 'emiten'} melebihi batas atas ARA (${numAra}). Rentang harga valid hari ini: ${numArb ?? '-'} s/d ${numAra}.`,
+      422,
+      'PRICE_ABOVE_ARA',
+      { symbol, price: numPrice, ara: numAra, arb: numArb }
+    );
+  }
+
+  if (numArb !== null && numPrice < numArb) {
+    throw createHttpError(
+      `Harga ${numPrice} untuk ${symbol || 'emiten'} berada di bawah batas bawah ARB (${numArb}). Rentang harga valid hari ini: ${numArb} s/d ${numAra ?? '-'}.`,
+      422,
+      'PRICE_BELOW_ARB',
+      { symbol, price: numPrice, ara: numAra, arb: numArb }
+    );
+  }
+
+  return { checked: true, valid: true, ara: numAra, arb: numArb };
+}
+
+/**
+ * Memvalidasi kecukupan saldo beli (`Trading Balance`) terhadap nilai pembelian + biaya transaksi.
+ *
+ * @param {Object} params
+ * @param {number} params.price
+ * @param {number} params.lot
+ * @param {number|null} [params.tradingBalance=null]
+ * @param {number|null} [params.estimatedAmount=null]
+ * @param {number} [params.buyFeeRate=DEFAULT_BUY_FEE_RATE]
+ * @param {string} [params.symbol='']
+ * @param {boolean} [params.skipBalanceCheck=false]
+ * @returns {Object}
+ */
+export function validateBuyBalanceSufficiency({
+  price,
+  lot,
+  tradingBalance = null,
+  estimatedAmount = null,
+  buyFeeRate = DEFAULT_BUY_FEE_RATE,
+  symbol = '',
+  skipBalanceCheck = false,
+} = {}) {
+  const numPrice = Math.round(Number(price));
+  const numLot = Math.round(Number(lot));
+  const rate = Number.isFinite(Number(buyFeeRate)) && Number(buyFeeRate) >= 0 ? Number(buyFeeRate) : DEFAULT_BUY_FEE_RATE;
+  const grossAmount = numPrice * numLot * 100;
+  const requiredAmount =
+    estimatedAmount !== null && estimatedAmount !== undefined && Number.isFinite(Number(estimatedAmount)) && Number(estimatedAmount) > 0
+      ? Math.ceil(Number(estimatedAmount))
+      : Math.ceil(grossAmount * (1 + rate));
+
+  if (skipBalanceCheck || tradingBalance === null || tradingBalance === undefined || !Number.isFinite(Number(tradingBalance))) {
+    return {
+      checked: false,
+      sufficient: true,
+      grossAmount,
+      requiredAmount,
+      tradingBalance: null,
+      remainingBalance: null,
+      maxAffordableLot: null,
+      buyFeeRate: rate,
+    };
+  }
+
+  const availableBalance = Number(tradingBalance);
+  const perLotWithFee = numPrice * 100 * (1 + rate);
+  const maxAffordableLot = availableBalance > 0 && perLotWithFee > 0 ? Math.floor(availableBalance / perLotWithFee) : 0;
+
+  if (requiredAmount > availableBalance) {
+    const shortfall = Math.ceil(requiredAmount - availableBalance);
+    throw createHttpError(
+      `Saldo Trading Balance (${availableBalance.toLocaleString('en-US')}) tidak mencukupi untuk membeli ${numLot} lot ${symbol || 'saham'} @ ${numPrice} (estimasi total: ${requiredAmount.toLocaleString('en-US')}, kurang: ${shortfall.toLocaleString('en-US')}, maks. terjangkau: ${maxAffordableLot} lot).`,
+      422,
+      'INSUFFICIENT_BALANCE',
+      {
+        symbol,
+        price: numPrice,
+        lot: numLot,
+        grossAmount,
+        requiredAmount,
+        tradingBalance: availableBalance,
+        shortfall,
+        maxAffordableLot,
+        buyFeeRate: rate,
+      }
+    );
+  }
+
+  return {
+    checked: true,
+    sufficient: true,
+    grossAmount,
+    requiredAmount,
+    tradingBalance: availableBalance,
+    remainingBalance: Number((availableBalance - requiredAmount).toFixed(2)),
+    maxAffordableLot,
+    buyFeeRate: rate,
   };
 }
 
@@ -523,22 +778,24 @@ export function validateAmendOrderParams({
   orderId,
   price = null,
   lot = null,
+  priceMode = 'LIMIT',
   allowNonStandardTick = false,
 } = {}) {
   const normalizedId = normalizeOrderId(orderId);
+  const normalizedPriceMode = normalizePriceMode(priceMode);
   const hasPrice = price !== null && price !== undefined && String(price).trim() !== '';
   const hasLot = lot !== null && lot !== undefined && String(lot).trim() !== '';
 
-  if (!hasPrice && !hasLot) {
+  if (normalizedPriceMode === 'LIMIT' && !hasPrice && !hasLot) {
     throw createHttpError(
-      'Minimal salah satu parameter price atau lot wajib diisi untuk Amend order.',
+      'Minimal salah satu parameter price, lot, atau priceMode (HAKA/HAKI) wajib diisi untuk Amend order.',
       400,
       'AMEND_FIELDS_REQUIRED'
     );
   }
 
   let parsedPrice = null;
-  if (hasPrice) {
+  if (normalizedPriceMode === 'LIMIT' && hasPrice) {
     parsedPrice = Number(price);
     if (!Number.isInteger(parsedPrice) || parsedPrice < 1) {
       throw createHttpError('Harga saham (price) harus berupa bilangan bulat positif >= 1.', 400, 'INVALID_PRICE');
@@ -568,6 +825,7 @@ export function validateAmendOrderParams({
     orderId: normalizedId,
     price: parsedPrice,
     lot: parsedLot,
+    priceMode: normalizedPriceMode,
   };
 }
 
@@ -1028,6 +1286,104 @@ async function locateTransactionModalInputs(page, side) {
     lotHandle: handles[lotIdx],
     priceMeta: inputInfos[priceIdx],
     lotMeta: inputInfos[lotIdx],
+  };
+}
+
+async function readModalMarketContext(page) {
+  const raw = await page.evaluate(() => {
+    const modal = document.querySelector('.ant-modal-content');
+    if (!modal) return null;
+    const text = (modal.innerText || '').trim();
+    const araMatch = text.match(/\bARA\s*\n+\s*([0-9.,]+)/i);
+    const arbMatch = text.match(/\bARB\s*\n+\s*([0-9.,]+)/i);
+    const prevMatch = text.match(/\bPrev\s*\n+\s*([0-9.,]+)/i);
+    const balanceMatch = text.match(/Trading\s*Balance\s*\n+\s*([0-9.,]+)/i);
+
+    let badgeBestBidText = null;
+    let badgeBestOfferText = null;
+    for (const el of Array.from(modal.querySelectorAll('div'))) {
+      const compact = (el.innerText || '').trim().replace(/\s+/g, ' ');
+      if (!badgeBestBidText && /^B\s+[0-9.,]+$/i.test(compact)) {
+        badgeBestBidText = compact.replace(/^B\s+/i, '');
+      }
+      if (!badgeBestOfferText && /^O\s+[0-9.,]+$/i.test(compact)) {
+        badgeBestOfferText = compact.replace(/^O\s+/i, '');
+      }
+      if (badgeBestBidText && badgeBestOfferText) break;
+    }
+
+    const orderbookBids = Array.from(modal.querySelectorAll('[data-cy="bid-button-in-transaction-modal"]'))
+      .map((el) => (el.innerText || '').trim())
+      .filter((t) => /^[0-9.,]+$/.test(t));
+    const orderbookOffers = Array.from(modal.querySelectorAll('[data-cy="offer-button-in-transaction-modal"]'))
+      .map((el) => (el.innerText || '').trim())
+      .filter((t) => /^[0-9.,]+$/.test(t));
+
+    let virtualFormula = null;
+    try {
+      virtualFormula = localStorage.getItem('virtualFormula');
+    } catch {
+      virtualFormula = null;
+    }
+
+    return {
+      araText: araMatch ? araMatch[1] : null,
+      arbText: arbMatch ? arbMatch[1] : null,
+      prevText: prevMatch ? prevMatch[1] : null,
+      tradingBalanceText: balanceMatch ? balanceMatch[1] : null,
+      badgeBestBidText,
+      badgeBestOfferText,
+      orderbookBids,
+      orderbookOffers,
+      virtualFormula,
+    };
+  });
+
+  if (!raw) {
+    return {
+      ara: null,
+      arb: null,
+      prev: null,
+      tradingBalance: null,
+      badgeBestBid: null,
+      badgeBestOffer: null,
+      orderbookBids: [],
+      orderbookOffers: [],
+      buyFeeRate: DEFAULT_BUY_FEE_RATE,
+    };
+  }
+
+  let buyFeeRate = DEFAULT_BUY_FEE_RATE;
+  if (raw.virtualFormula) {
+    try {
+      const parsedFormula = JSON.parse(raw.virtualFormula);
+      const buyFormula = String(parsedFormula?.state?.formula?.buy?.fee || parsedFormula?.state?.formula?.buy?.lot || '');
+      const feeMatch = buyFormula.match(/\*\s*(0\.[0-9]+)/);
+      if (feeMatch) {
+        const parsedRate = Number(feeMatch[1]);
+        if (Number.isFinite(parsedRate) && parsedRate >= 0 && parsedRate < 0.1) {
+          buyFeeRate = parsedRate;
+        }
+      }
+    } catch {
+      // Gunakan default fee
+    }
+  }
+
+  return {
+    ara: parseLocaleNumber(raw.araText),
+    arb: parseLocaleNumber(raw.arbText),
+    prev: parseLocaleNumber(raw.prevText),
+    tradingBalance: parseLocaleNumber(raw.tradingBalanceText),
+    badgeBestBid: parseLocaleNumber(raw.badgeBestBidText),
+    badgeBestOffer: parseLocaleNumber(raw.badgeBestOfferText),
+    orderbookBids: (Array.isArray(raw.orderbookBids) ? raw.orderbookBids : [])
+      .map(parseLocaleNumber)
+      .filter((n) => Number.isFinite(n) && n > 0),
+    orderbookOffers: (Array.isArray(raw.orderbookOffers) ? raw.orderbookOffers : [])
+      .map(parseLocaleNumber)
+      .filter((n) => Number.isFinite(n) && n > 0),
+    buyFeeRate,
   };
 }
 
@@ -1575,12 +1931,15 @@ export async function syncTradingOrders({
  */
 export async function executeBuyOrder({
   symbol,
-  price,
+  price = null,
   lot,
+  priceMode = 'LIMIT',
   dryRun = false,
   switchAccountTo = null,
   expectedAccountType = null,
   allowNonStandardTick = false,
+  skipAraArbCheck = false,
+  skipBalanceCheck = false,
   headless = true,
   persistToDb = true,
   _deps = {},
@@ -1590,6 +1949,7 @@ export async function executeBuyOrder({
     price,
     lot,
     side: 'BUY',
+    priceMode,
     allowNonStandardTick,
   });
   const requestedSwitch = normalizeAccountTypeInput(switchAccountTo);
@@ -1660,21 +2020,83 @@ export async function executeBuyOrder({
       accountStatus = await inspectAccountStatusOnPage(page, collector);
 
       const { priceHandle, lotHandle, priceMeta } = await locateTransactionModalInputs(page, 'BUY');
-      if (!allowNonStandardTick && priceMeta?.step > 1 && validated.price % priceMeta.step !== 0) {
+      const marketContext = await readModalMarketContext(page);
+
+      let priceResolution;
+      let effectivePrice;
+      let araArbBounds;
+      let balanceCheck;
+      try {
+        priceResolution = resolveHakaHakiPrice({
+          priceMode: validated.priceMode,
+          explicitPrice: validated.price,
+          marketContext,
+          side: 'BUY',
+          symbol: validated.symbol,
+        });
+        effectivePrice = priceResolution.resolvedPrice;
+
+        const tick = priceMeta?.step > 1 ? priceMeta.step : getIdxTickSize(effectivePrice);
+        if (!allowNonStandardTick && effectivePrice % tick !== 0) {
+          throw createHttpError(
+            `Harga ${effectivePrice} tidak sesuai step tick Stockbit (${tick}) untuk ${validated.symbol}.`,
+            400,
+            'INVALID_TICK_SIZE'
+          );
+        }
+
+        araArbBounds = validateAraArbBounds({
+          price: effectivePrice,
+          ara: marketContext.ara,
+          arb: marketContext.arb,
+          symbol: validated.symbol,
+          skipAraArbCheck: Boolean(skipAraArbCheck),
+        });
+
+        balanceCheck = validateBuyBalanceSufficiency({
+          price: effectivePrice,
+          lot: validated.lot,
+          tradingBalance: marketContext.tradingBalance,
+          buyFeeRate: marketContext.buyFeeRate,
+          symbol: validated.symbol,
+          skipBalanceCheck: Boolean(skipBalanceCheck),
+        });
+      } catch (validationErr) {
         await closeActiveModalIfAny(page);
-        throw createHttpError(
-          `Harga ${validated.price} tidak sesuai step tick Stockbit (${priceMeta.step}) untuk ${validated.symbol}.`,
-          400,
-          'INVALID_TICK_SIZE'
-        );
+        throw validationErr;
       }
 
-      const appliedPrice = await setAntInputNumberValue(page, priceHandle, validated.price);
+      const appliedPrice = await setAntInputNumberValue(page, priceHandle, effectivePrice);
       const appliedLot = await setAntInputNumberValue(page, lotHandle, validated.lot);
       const modalSummary = await readModalSummary(page);
 
       const estimatedAmount =
-        parseLocaleNumber(modalSummary?.amountText) ?? validated.estimatedGrossAmount;
+        parseLocaleNumber(modalSummary?.amountText) ?? effectivePrice * validated.lot * 100;
+
+      // Re-validasi kecukupan saldo terhadap Amount aktual yang dihitung Stockbit (sudah termasuk fee)
+      try {
+        balanceCheck = validateBuyBalanceSufficiency({
+          price: effectivePrice,
+          lot: validated.lot,
+          tradingBalance: marketContext.tradingBalance,
+          estimatedAmount,
+          buyFeeRate: marketContext.buyFeeRate,
+          symbol: validated.symbol,
+          skipBalanceCheck: Boolean(skipBalanceCheck),
+        });
+      } catch (balanceErr) {
+        await closeActiveModalIfAny(page);
+        throw balanceErr;
+      }
+
+      const marketBounds = {
+        ara: marketContext.ara,
+        arb: marketContext.arb,
+        prev: marketContext.prev,
+        bestBid: priceResolution.bestBid,
+        bestOffer: priceResolution.bestOffer,
+        araArbChecked: araArbBounds.checked,
+      };
 
       if (dryRun) {
         await closeActiveModalIfAny(page);
@@ -1686,8 +2108,12 @@ export async function executeBuyOrder({
           targetUrl: symbolUrl,
           accountStatus,
           switchedAccount,
+          priceResolution,
+          marketBounds,
+          balanceCheck,
           requestedOrder: {
-            price: validated.price,
+            priceMode: validated.priceMode,
+            price: effectivePrice,
             lot: validated.lot,
           },
           appliedForm: {
@@ -1706,10 +2132,10 @@ export async function executeBuyOrder({
       if (!modalSummary?.placeOrderEnabled) {
         await closeActiveModalIfAny(page);
         throw createHttpError(
-          `Tombol Place Order tidak aktif untuk BUY ${validated.symbol} (${validated.lot} lot @ ${validated.price}). Periksa saldo Trading Balance (${modalSummary?.tradingBalanceText ?? '-'}) atau batas ARA/ARB.`,
+          `Tombol Place Order tidak aktif untuk BUY ${validated.symbol} (${validated.lot} lot @ ${effectivePrice}). Periksa saldo Trading Balance (${modalSummary?.tradingBalanceText ?? '-'}) atau batas ARA/ARB.`,
           422,
           'PLACE_ORDER_DISABLED',
-          { modalSummary }
+          { modalSummary, marketBounds, balanceCheck }
         );
       }
 
@@ -1725,7 +2151,7 @@ export async function executeBuyOrder({
           accountType: accountStatus.accountType,
           side: 'BUY',
           stockCode: validated.symbol,
-          price: validated.price,
+          price: effectivePrice,
           lot: validated.lot,
           estimatedAmount,
           status: execution.orderStatus,
@@ -1744,8 +2170,12 @@ export async function executeBuyOrder({
         targetUrl: symbolUrl,
         accountStatus,
         switchedAccount,
+        priceResolution,
+        marketBounds,
+        balanceCheck,
         order: {
-          price: validated.price,
+          priceMode: validated.priceMode,
+          price: effectivePrice,
           lot: validated.lot,
           estimatedAmount,
           status: execution.orderStatus,
@@ -1790,12 +2220,14 @@ export async function executeBuyOrder({
  */
 export async function executeSellOrder({
   symbol,
-  price,
+  price = null,
   lot,
+  priceMode = 'LIMIT',
   dryRun = false,
   switchAccountTo = null,
   expectedAccountType = null,
   allowNonStandardTick = false,
+  skipAraArbCheck = false,
   headless = true,
   persistToDb = true,
   _deps = {},
@@ -1805,6 +2237,7 @@ export async function executeSellOrder({
     price,
     lot,
     side: 'SELL',
+    priceMode,
     allowNonStandardTick,
   });
   const requestedSwitch = normalizeAccountTypeInput(switchAccountTo);
@@ -1897,22 +2330,58 @@ export async function executeSellOrder({
       await new Promise((r) => setTimeout(r, 800));
 
       const { priceHandle, lotHandle, priceMeta } = await locateTransactionModalInputs(page, 'SELL');
-      if (!allowNonStandardTick && priceMeta?.step > 1 && validated.price % priceMeta.step !== 0) {
+      const marketContext = await readModalMarketContext(page);
+
+      let priceResolution;
+      let effectivePrice;
+      let araArbBounds;
+      try {
+        priceResolution = resolveHakaHakiPrice({
+          priceMode: validated.priceMode,
+          explicitPrice: validated.price,
+          marketContext,
+          side: 'SELL',
+          symbol: validated.symbol,
+        });
+        effectivePrice = priceResolution.resolvedPrice;
+
+        const tick = priceMeta?.step > 1 ? priceMeta.step : getIdxTickSize(effectivePrice);
+        if (!allowNonStandardTick && effectivePrice % tick !== 0) {
+          throw createHttpError(
+            `Harga ${effectivePrice} tidak sesuai step tick Stockbit (${tick}) untuk ${validated.symbol}.`,
+            400,
+            'INVALID_TICK_SIZE'
+          );
+        }
+
+        araArbBounds = validateAraArbBounds({
+          price: effectivePrice,
+          ara: marketContext.ara,
+          arb: marketContext.arb,
+          symbol: validated.symbol,
+          skipAraArbCheck: Boolean(skipAraArbCheck),
+        });
+      } catch (validationErr) {
         await closeActiveModalIfAny(page);
-        throw createHttpError(
-          `Harga ${validated.price} tidak sesuai step tick Stockbit (${priceMeta.step}) untuk ${validated.symbol}.`,
-          400,
-          'INVALID_TICK_SIZE'
-        );
+        throw validationErr;
       }
 
       // Atur jumlah lot jual lalu harga jual
       const appliedLot = await setAntInputNumberValue(page, lotHandle, validated.lot);
-      const appliedPrice = await setAntInputNumberValue(page, priceHandle, validated.price);
+      const appliedPrice = await setAntInputNumberValue(page, priceHandle, effectivePrice);
       const modalSummary = await readModalSummary(page);
 
       const estimatedAmount =
-        parseLocaleNumber(modalSummary?.amountText) ?? validated.estimatedGrossAmount;
+        parseLocaleNumber(modalSummary?.amountText) ?? effectivePrice * validated.lot * 100;
+
+      const marketBounds = {
+        ara: marketContext.ara,
+        arb: marketContext.arb,
+        prev: marketContext.prev,
+        bestBid: priceResolution.bestBid,
+        bestOffer: priceResolution.bestOffer,
+        araArbChecked: araArbBounds.checked,
+      };
 
       if (dryRun) {
         await closeActiveModalIfAny(page);
@@ -1925,8 +2394,11 @@ export async function executeSellOrder({
           accountStatus,
           switchedAccount,
           holdingBefore,
+          priceResolution,
+          marketBounds,
           requestedOrder: {
-            price: validated.price,
+            priceMode: validated.priceMode,
+            price: effectivePrice,
             lot: validated.lot,
           },
           appliedForm: {
@@ -1946,10 +2418,10 @@ export async function executeSellOrder({
       if (!modalSummary?.placeOrderEnabled) {
         await closeActiveModalIfAny(page);
         throw createHttpError(
-          `Tombol Place Order tidak aktif untuk SELL ${validated.symbol} (${validated.lot} lot @ ${validated.price}).`,
+          `Tombol Place Order tidak aktif untuk SELL ${validated.symbol} (${validated.lot} lot @ ${effectivePrice}).`,
           422,
           'PLACE_ORDER_DISABLED',
-          { modalSummary }
+          { modalSummary, marketBounds }
         );
       }
 
@@ -1965,7 +2437,7 @@ export async function executeSellOrder({
           accountType: accountStatus.accountType,
           side: 'SELL',
           stockCode: validated.symbol,
-          price: validated.price,
+          price: effectivePrice,
           lot: validated.lot,
           estimatedAmount,
           status: execution.orderStatus,
@@ -1985,8 +2457,11 @@ export async function executeSellOrder({
         accountStatus,
         switchedAccount,
         holdingBefore,
+        priceResolution,
+        marketBounds,
         order: {
-          price: validated.price,
+          priceMode: validated.priceMode,
+          price: effectivePrice,
           lot: validated.lot,
           estimatedAmount,
           status: execution.orderStatus,
@@ -2115,10 +2590,13 @@ export async function executeAmendOrder({
   orderId,
   price = null,
   lot = null,
+  priceMode = 'LIMIT',
   dryRun = false,
   switchAccountTo = null,
   expectedAccountType = null,
   allowNonStandardTick = false,
+  skipAraArbCheck = false,
+  skipBalanceCheck = false,
   headless = true,
   persistToDb = true,
   _deps = {},
@@ -2127,6 +2605,7 @@ export async function executeAmendOrder({
     orderId,
     price,
     lot,
+    priceMode,
     allowNonStandardTick,
   });
   const requestedSwitch = normalizeAccountTypeInput(switchAccountTo);
@@ -2182,7 +2661,6 @@ export async function executeAmendOrder({
         actionType: 'AMEND',
       });
 
-      const targetPrice = validated.price ?? Number(orderBefore.price);
       const targetLot = validated.lot ?? Number(orderBefore.lotOrdered);
       const side = orderBefore.action === 'SELL' ? 'SELL' : 'BUY';
 
@@ -2200,34 +2678,86 @@ export async function executeAmendOrder({
       await new Promise((r) => setTimeout(r, 800));
 
       const { priceHandle, lotHandle, priceMeta, lotMeta } = await locateTransactionModalInputs(page, side);
-      if (!allowNonStandardTick && priceMeta?.step > 1 && targetPrice % priceMeta.step !== 0) {
-        await closeActiveModalIfAny(page);
-        throw createHttpError(
-          `Harga ${targetPrice} tidak sesuai step tick Stockbit (${priceMeta.step}) untuk ${orderBefore.symbol}.`,
-          400,
-          'INVALID_TICK_SIZE'
-        );
-      }
+      const marketContext = await readModalMarketContext(page);
 
-      if (
-        side === 'SELL' &&
-        lotMeta?.ariaValueMax !== null &&
-        lotMeta?.ariaValueMax !== '' &&
-        Number.isFinite(Number(lotMeta.ariaValueMax)) &&
-        targetLot > Number(lotMeta.ariaValueMax)
-      ) {
+      let priceResolution;
+      let targetPrice;
+      let araArbBounds;
+      let balanceCheck = null;
+      try {
+        const explicitOrCurrent = validated.price ?? Number(orderBefore.price);
+        priceResolution = resolveHakaHakiPrice({
+          priceMode: validated.priceMode,
+          explicitPrice: explicitOrCurrent,
+          marketContext,
+          side,
+          symbol: orderBefore.symbol || validated.orderId,
+        });
+        targetPrice = priceResolution.resolvedPrice;
+
+        const tick = priceMeta?.step > 1 ? priceMeta.step : getIdxTickSize(targetPrice);
+        if (!allowNonStandardTick && targetPrice % tick !== 0) {
+          throw createHttpError(
+            `Harga ${targetPrice} tidak sesuai step tick Stockbit (${tick}) untuk ${orderBefore.symbol}.`,
+            400,
+            'INVALID_TICK_SIZE'
+          );
+        }
+
+        if (
+          side === 'SELL' &&
+          lotMeta?.ariaValueMax !== null &&
+          lotMeta?.ariaValueMax !== '' &&
+          Number.isFinite(Number(lotMeta.ariaValueMax)) &&
+          targetLot > Number(lotMeta.ariaValueMax)
+        ) {
+          throw createHttpError(
+            `Jumlah lot amend (${targetLot} lot) melebihi batas maksimal tersedia (${lotMeta.ariaValueMax} lot) untuk ${orderBefore.symbol}.`,
+            422,
+            'INSUFFICIENT_LOT'
+          );
+        }
+
+        araArbBounds = validateAraArbBounds({
+          price: targetPrice,
+          ara: marketContext.ara,
+          arb: marketContext.arb,
+          symbol: orderBefore.symbol || validated.orderId,
+          skipAraArbCheck: Boolean(skipAraArbCheck),
+        });
+
+        if (side === 'BUY' && marketContext.tradingBalance !== null) {
+          const previouslyAllocated =
+            Number(orderBefore.amountInvested) > 0
+              ? Number(orderBefore.amountInvested)
+              : Number(orderBefore.price) * Number(orderBefore.lotOrdered) * 100 * (1 + marketContext.buyFeeRate);
+          balanceCheck = validateBuyBalanceSufficiency({
+            price: targetPrice,
+            lot: targetLot,
+            tradingBalance: marketContext.tradingBalance + previouslyAllocated,
+            buyFeeRate: marketContext.buyFeeRate,
+            symbol: orderBefore.symbol || validated.orderId,
+            skipBalanceCheck: Boolean(skipBalanceCheck),
+          });
+        }
+      } catch (validationErr) {
         await closeActiveModalIfAny(page);
-        throw createHttpError(
-          `Jumlah lot amend (${targetLot} lot) melebihi batas maksimal tersedia (${lotMeta.ariaValueMax} lot) untuk ${orderBefore.symbol}.`,
-          422,
-          'INSUFFICIENT_LOT'
-        );
+        throw validationErr;
       }
 
       const appliedPrice = await setAntInputNumberValue(page, priceHandle, targetPrice);
       const appliedLot = await setAntInputNumberValue(page, lotHandle, targetLot);
       const modalSummary = await readModalSummary(page);
       const estimatedAmount = parseLocaleNumber(modalSummary?.amountText) ?? targetPrice * targetLot * 100;
+
+      const marketBounds = {
+        ara: marketContext.ara,
+        arb: marketContext.arb,
+        prev: marketContext.prev,
+        bestBid: priceResolution.bestBid,
+        bestOffer: priceResolution.bestOffer,
+        araArbChecked: araArbBounds.checked,
+      };
 
       if (dryRun) {
         await closeActiveModalIfAny(page);
@@ -2240,7 +2770,11 @@ export async function executeAmendOrder({
           accountStatus,
           switchedAccount,
           orderBefore,
+          priceResolution,
+          marketBounds,
+          ...(balanceCheck ? { balanceCheck } : {}),
           requestedAmend: {
+            priceMode: validated.priceMode,
             price: targetPrice,
             lot: targetLot,
           },
@@ -2262,7 +2796,7 @@ export async function executeAmendOrder({
           `Tombol Place Order tidak aktif untuk Amend order ${validated.orderId} (${targetLot} lot @ ${targetPrice}).`,
           422,
           'PLACE_ORDER_DISABLED',
-          { modalSummary }
+          { modalSummary, marketBounds }
         );
       }
 
@@ -2301,9 +2835,13 @@ export async function executeAmendOrder({
         accountStatus,
         switchedAccount,
         orderBefore,
+        priceResolution,
+        marketBounds,
+        ...(balanceCheck ? { balanceCheck } : {}),
         amendedOrder: {
           symbol: orderBefore.symbol,
           side,
+          priceMode: validated.priceMode,
           price: targetPrice,
           lot: targetLot,
           estimatedAmount,
