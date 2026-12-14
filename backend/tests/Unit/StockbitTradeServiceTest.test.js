@@ -2,8 +2,11 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   normalizeStockSymbol,
+  normalizeOrderId,
   getIdxTickSize,
   validateOrderParams,
+  validateAmendOrderParams,
+  findManageableOrder,
   normalizeAccountTypeInput,
   detectTradingAccountStatusFromSignals,
   checkAccountTypeGuard,
@@ -12,6 +15,8 @@ import {
   validateSellEligibility,
   executeBuyOrder,
   executeSellOrder,
+  executeAmendOrder,
+  executeCancelOrder,
 } from '../../src/services/stockbitTradeService.js';
 
 function createMockTradePage({
@@ -19,14 +24,17 @@ function createMockTradePage({
   localStorageData = { tradingAccountType: 'virtual', tradingBroker: 'virtual' },
   virtualBtnText = 'Virtual Area',
   portfolioPayload = null,
+  ordersPayload = null,
   modalSide = 'BUY',
   availableLot = 5,
   placeOrderDisabled = false,
   postOrderResponse = null,
+  cancelNeedsConfirm = false,
 } = {}) {
   let currentUrl = url;
   const listeners = new Map();
   let modalOpen = false;
+  let cancelConfirmOpen = false;
   const clicks = [];
   const inputValues = modalSide === 'BUY' ? ['5,800', '0'] : [String(availableLot), '152'];
   let activeInputIndex = 0;
@@ -88,6 +96,15 @@ function createMockTradePage({
           status: () => 200,
           headers: () => ({ 'content-type': 'application/json' }),
           json: async () => portfolioPayload,
+        });
+      }
+      if (ordersPayload && target.includes('/trade/order')) {
+        await emitResponse({
+          url: () => 'https://exodus.api.stockbit.com/virtualtrading/order',
+          request: () => ({ method: () => 'GET' }),
+          status: () => 200,
+          headers: () => ({ 'content-type': 'application/json' }),
+          json: async () => ordersPayload,
         });
       }
     },
@@ -168,6 +185,15 @@ function createMockTradePage({
         modalOpen = false;
         return true;
       }
+      if (src.includes('rowStillCancelable')) {
+        return {
+          toasts: !cancelConfirmOpen && postOrderResponse ? ['Order cancelled'] : [],
+          popupCount: cancelConfirmOpen ? 1 : 0,
+          hasPinInput: false,
+          confirmBtnText: cancelConfirmOpen ? 'Yes' : null,
+          rowStillCancelable: cancelConfirmOpen,
+        };
+      }
       if (src.includes('ant-message-notice-content')) {
         return {
           toasts: postOrderResponse ? ['Order placed'] : [],
@@ -180,6 +206,50 @@ function createMockTradePage({
       if (src.includes('targetRegex')) {
         clicks.push(`switch-attempt:${args[0]}`);
         return null;
+      }
+      if (src.includes('foundButton')) {
+        const isCancel = String(args[0]?.labelSource || '').includes('cancel');
+        return {
+          foundRow: true,
+          foundButton: true,
+          enabled: true,
+          buttonText: isCancel ? 'Cancel' : 'Amend',
+        };
+      }
+      if (src.includes('btn.scrollIntoView')) {
+        const isCancel = String(args[0]?.labelSource || '').includes('cancel');
+        if (isCancel) {
+          clicks.push(`row-cancel:${args[0].id}`);
+          if (cancelNeedsConfirm) {
+            cancelConfirmOpen = true;
+          } else if (postOrderResponse) {
+            await emitResponse({
+              url: () => 'https://exodus.api.stockbit.com/virtualtrading/order/cancel',
+              request: () => ({ method: () => 'POST' }),
+              status: () => postOrderResponse.status ?? 200,
+              headers: () => ({ 'content-type': 'application/json' }),
+              json: async () => postOrderResponse.body,
+            });
+          }
+        } else {
+          clicks.push(`row-amend:${args[0].id}`);
+          modalOpen = true;
+        }
+        return { clicked: true };
+      }
+      if (src.includes('topPopup.querySelectorAll')) {
+        clicks.push(`confirm-cancel:${args[0]}`);
+        cancelConfirmOpen = false;
+        if (postOrderResponse) {
+          await emitResponse({
+            url: () => 'https://exodus.api.stockbit.com/virtualtrading/order/cancel',
+            request: () => ({ method: () => 'POST' }),
+            status: () => postOrderResponse.status ?? 200,
+            headers: () => ({ 'content-type': 'application/json' }),
+            json: async () => postOrderResponse.body,
+          });
+        }
+        return undefined;
       }
       return null;
     },
@@ -541,6 +611,210 @@ describe('StockbitTradeServiceTest (Unit)', () => {
       );
 
       assert.ok(!mock.clicks.some((c) => c.startsWith('porto-close:')));
+    });
+  });
+
+  describe('normalizeOrderId(), validateAmendOrderParams(), & findManageableOrder()', () => {
+    it('harus memvalidasi orderId dan parameter amend (price/lot/tick)', () => {
+      assert.strictEqual(normalizeOrderId(' 17925009 '), '17925009');
+      assert.throws(() => normalizeOrderId(''), (err) => err.statusCode === 400 && err.code === 'INVALID_ORDER_ID');
+
+      assert.throws(
+        () => validateAmendOrderParams({ orderId: '17925009' }),
+        (err) => err.statusCode === 400 && err.code === 'AMEND_FIELDS_REQUIRED'
+      );
+
+      assert.throws(
+        () => validateAmendOrderParams({ orderId: '17925009', price: 5810 }),
+        (err) => err.statusCode === 400 && err.code === 'INVALID_TICK_SIZE'
+      );
+
+      const priceOnly = validateAmendOrderParams({ orderId: '17925009', price: 150 });
+      assert.deepStrictEqual(priceOnly, { orderId: '17925009', price: 150, lot: null });
+
+      const lotOnly = validateAmendOrderParams({ orderId: '17925009', lot: 3 });
+      assert.deepStrictEqual(lotOnly, { orderId: '17925009', price: null, lot: 3 });
+    });
+
+    it('findManageableOrder harus menerima order OPEN/PARTIAL dan menolak MATCH atau tidak ditemukan', () => {
+      const orders = [
+        { id: '17925009', marketOrderId: '17925009', action: 'BUY', symbol: 'AXIO', status: 'OPEN', price: 152, lotOrdered: 1 },
+        { id: '17924579', marketOrderId: '17924579', action: 'BUY', symbol: 'AXIO', status: 'MATCH', price: 149, lotOrdered: 1 },
+      ];
+
+      const open = findManageableOrder({ orderId: '17925009', orders, actionType: 'AMEND' });
+      assert.strictEqual(open.symbol, 'AXIO');
+
+      assert.throws(
+        () => findManageableOrder({ orderId: '17924579', orders, actionType: 'AMEND' }),
+        (err) => err.statusCode === 422 && err.code === 'ORDER_NOT_AMENDABLE'
+      );
+
+      assert.throws(
+        () => findManageableOrder({ orderId: '17924579', orders, actionType: 'CANCEL' }),
+        (err) => err.statusCode === 422 && err.code === 'ORDER_NOT_CANCELLABLE'
+      );
+
+      assert.throws(
+        () => findManageableOrder({ orderId: '99999999', orders, actionType: 'CANCEL' }),
+        (err) => err.statusCode === 404 && err.code === 'ORDER_NOT_FOUND'
+      );
+    });
+  });
+
+  describe('executeAmendOrder() & executeCancelOrder() (Mocked Browser)', () => {
+    const sampleOrdersPayload = {
+      data: [
+        {
+          id: '17925009',
+          market_order_id: '17925009',
+          action: 'BUY',
+          symbol: 'AXIO',
+          status: 'OPEN',
+          price: 152,
+          total: 1,
+          done: 0,
+          open: 1,
+        },
+        {
+          id: '17924579',
+          market_order_id: '17924579',
+          action: 'BUY',
+          symbol: 'AXIO',
+          status: 'MATCH',
+          price: 149,
+          total: 1,
+          done: 1,
+          open: 0,
+        },
+      ],
+    };
+
+    it('executeAmendOrder dryRun harus membuka modal Amend dan mengisi price/lot tanpa submit', async () => {
+      const mock = createMockTradePage({ modalSide: 'BUY', ordersPayload: sampleOrdersPayload });
+      let dbCalled = false;
+
+      const res = await executeAmendOrder({
+        orderId: '17925009',
+        price: 150,
+        lot: 2,
+        dryRun: true,
+        _deps: {
+          openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+          setupScraperPageFn: async () => mock.page,
+          closeBrowserSessionFn: async () => {},
+          updateTradeOrderByStockbitIdFn: async () => {
+            dbCalled = true;
+          },
+        },
+      });
+
+      assert.strictEqual(res.dryRun, true);
+      assert.strictEqual(res.switchedAccount, false);
+      assert.ok(mock.clicks.includes('row-amend:17925009'));
+      assert.strictEqual(res.appliedForm.price, 150);
+      assert.strictEqual(res.appliedForm.lot, 2);
+      assert.strictEqual(dbCalled, false);
+      assert.ok(!mock.clicks.includes('place-order'));
+    });
+
+    it('executeAmendOrder live mock harus submit perubahan dan memperbarui database lokal', async () => {
+      const mock = createMockTradePage({
+        modalSide: 'BUY',
+        ordersPayload: sampleOrdersPayload,
+        postOrderResponse: {
+          status: 200,
+          body: { message: 'Order amended', data: { order_id: '17925099', status: 'OPEN' } },
+        },
+      });
+      let updatedArgs = null;
+
+      const res = await executeAmendOrder({
+        orderId: '17925009',
+        price: 150,
+        dryRun: false,
+        _deps: {
+          openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+          setupScraperPageFn: async () => mock.page,
+          closeBrowserSessionFn: async () => {},
+          updateTradeOrderByStockbitIdFn: async (args) => {
+            updatedArgs = args;
+            return { updated: true, affectedRows: 1, stockbitOrderId: args.newStockbitOrderId || args.stockbitOrderId };
+          },
+        },
+      });
+
+      assert.strictEqual(res.dryRun, false);
+      assert.ok(mock.clicks.includes('row-amend:17925009'));
+      assert.ok(mock.clicks.includes('place-order'));
+      assert.strictEqual(res.newOrderId, '17925099');
+      assert.strictEqual(updatedArgs.stockbitOrderId, '17925009');
+      assert.strictEqual(updatedArgs.newStockbitOrderId, '17925099');
+      assert.strictEqual(updatedArgs.price, 150);
+      assert.strictEqual(updatedArgs.lot, 1);
+    });
+
+    it('executeCancelOrder dryRun dan live mock (dengan konfirmasi dialog) harus berjalan sesuai aturan', async () => {
+      const dryMock = createMockTradePage({ ordersPayload: sampleOrdersPayload });
+      const dryRes = await executeCancelOrder({
+        orderId: '17925009',
+        dryRun: true,
+        _deps: {
+          openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+          setupScraperPageFn: async () => dryMock.page,
+          closeBrowserSessionFn: async () => {},
+        },
+      });
+      assert.strictEqual(dryRes.dryRun, true);
+      assert.strictEqual(dryRes.cancelButtonAvailable, true);
+      assert.ok(!dryMock.clicks.includes('row-cancel:17925009'));
+
+      const liveMock = createMockTradePage({
+        ordersPayload: sampleOrdersPayload,
+        cancelNeedsConfirm: true,
+        postOrderResponse: {
+          status: 200,
+          body: { message: 'Order withdrawn', data: { status: 'WITHDRAWN' } },
+        },
+      });
+      let cancelDbArgs = null;
+
+      const liveRes = await executeCancelOrder({
+        orderId: '17925009',
+        dryRun: false,
+        _deps: {
+          openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+          setupScraperPageFn: async () => liveMock.page,
+          closeBrowserSessionFn: async () => {},
+          updateTradeOrderByStockbitIdFn: async (args) => {
+            cancelDbArgs = args;
+            return { updated: true, affectedRows: 1, stockbitOrderId: args.stockbitOrderId };
+          },
+        },
+      });
+
+      assert.strictEqual(liveRes.dryRun, false);
+      assert.ok(liveMock.clicks.includes('row-cancel:17925009'));
+      assert.ok(liveMock.clicks.includes('confirm-cancel:Yes'));
+      assert.strictEqual(liveRes.cancelResult.status, 'WITHDRAWN');
+      assert.strictEqual(cancelDbArgs.status, 'WITHDRAWN');
+    });
+
+    it('executeCancelOrder harus menolak order berstatus MATCH tanpa mengklik Cancel', async () => {
+      const mock = createMockTradePage({ ordersPayload: sampleOrdersPayload });
+      await assert.rejects(
+        () =>
+          executeCancelOrder({
+            orderId: '17924579',
+            _deps: {
+              openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+              setupScraperPageFn: async () => mock.page,
+              closeBrowserSessionFn: async () => {},
+            },
+          }),
+        (err) => err.statusCode === 422 && err.code === 'ORDER_NOT_CANCELLABLE'
+      );
+      assert.ok(!mock.clicks.some((c) => c.startsWith('row-cancel:')));
     });
   });
 });

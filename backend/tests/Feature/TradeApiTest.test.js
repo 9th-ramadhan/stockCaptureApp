@@ -93,4 +93,36 @@ describe('TradeApiTest (Feature)', () => {
     assert.ok(Array.isArray(okJson.data));
     assert.strictEqual(typeof okJson.count, 'number');
   });
+
+  it('PATCH /api/trade/orders/:orderId dan POST /api/trade/orders/:orderId/amend harus menolak input invalid dengan HTTP 400', async () => {
+    const emptyAmend = await fetch(`${baseUrl}/api/trade/orders/17925009`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.strictEqual(emptyAmend.status, 400);
+
+    const badTickAmend = await fetch(`${baseUrl}/api/trade/orders/17925009/amend`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ price: 5810 }),
+    });
+    assert.strictEqual(badTickAmend.status, 400);
+  });
+
+  it('DELETE /api/trade/orders/:orderId dan POST /api/trade/orders/:orderId/cancel harus menolak expectedAccountType invalid dengan HTTP 400', async () => {
+    const badCancel = await fetch(`${baseUrl}/api/trade/orders/17925009`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedAccountType: 'INVALID' }),
+    });
+    assert.strictEqual(badCancel.status, 400);
+
+    const badCancelPost = await fetch(`${baseUrl}/api/trade/orders/17925009/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ switchAccountTo: 'OTHER' }),
+    });
+    assert.strictEqual(badCancelPost.status, 400);
+  });
 });

@@ -116,12 +116,15 @@ export {
   getStreamStatus,
 } from './orderbookStreamService.js';
 
-// 6. Re-export Trading Saham Stockbit (Buy/Sell, Status Akun, Portfolio, Orders)
+// 6. Re-export Trading Saham Stockbit (Buy/Sell, Amend/Cancel, Status Akun, Portfolio, Orders)
 export {
   withTradeLock,
   normalizeStockSymbol,
+  normalizeOrderId,
   getIdxTickSize,
   validateOrderParams,
+  validateAmendOrderParams,
+  findManageableOrder,
   normalizeAccountTypeInput,
   detectTradingAccountStatusFromSignals,
   checkAccountTypeGuard,
@@ -135,6 +138,8 @@ export {
   getTradingOrders,
   executeBuyOrder,
   executeSellOrder,
+  executeAmendOrder,
+  executeCancelOrder,
 } from './stockbitTradeService.js';
 
 // Internal imports untuk alur kerja legacy

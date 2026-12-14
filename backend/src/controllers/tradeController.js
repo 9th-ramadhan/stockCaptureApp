@@ -5,7 +5,11 @@ import {
   getTradingOrders,
   executeBuyOrder,
   executeSellOrder,
+  executeAmendOrder,
+  executeCancelOrder,
   validateOrderParams,
+  validateAmendOrderParams,
+  normalizeOrderId,
   normalizeAccountTypeInput,
 } from '../services/puppeteerService.js';
 import { getTradeOrderHistory } from '../models/tradeModel.js';
@@ -238,6 +242,95 @@ export async function handleGetTradeHistory(req, res, next) {
     });
   } catch (error) {
     error.customMessage = 'Gagal mengambil riwayat order trading lokal';
+    next(error);
+  }
+}
+
+/**
+ * Mengubah (Amend) harga dan/atau lot order yang masih OPEN/PARTIAL.
+ * PATCH /api/trade/orders/:orderId atau POST /api/trade/orders/:orderId/amend
+ */
+export async function handleAmendOrder(req, res, next) {
+  try {
+    const { orderId } = req.params;
+    const {
+      price = null,
+      lot = null,
+      dryRun = false,
+      switchAccountTo = null,
+      expectedAccountType = null,
+      allowNonStandardTick = false,
+      headless = true,
+    } = req.body || {};
+
+    validateAmendOrderParams({
+      orderId,
+      price,
+      lot,
+      allowNonStandardTick: Boolean(allowNonStandardTick),
+    });
+    const normalizedSwitch = normalizeAccountTypeInput(switchAccountTo);
+    const normalizedExpected = normalizeAccountTypeInput(expectedAccountType);
+
+    const result = await executeAmendOrder({
+      orderId,
+      price,
+      lot,
+      dryRun: Boolean(dryRun),
+      switchAccountTo: normalizedSwitch,
+      expectedAccountType: normalizedExpected,
+      allowNonStandardTick: Boolean(allowNonStandardTick),
+      headless: headless !== false,
+    });
+
+    return res.status(200).json({
+      status: 'success',
+      message: result.dryRun
+        ? `Simulasi (dry-run) Amend order ${result.orderId} berhasil divalidasi`
+        : `Order ${result.orderId} berhasil di-Amend (${result.amendedOrder?.status || 'SUBMITTED'})`,
+      data: result,
+    });
+  } catch (error) {
+    error.customMessage = error.statusCode ? error.message : 'Gagal mengubah (Amend) order saham Stockbit';
+    next(error);
+  }
+}
+
+/**
+ * Membatalkan (Cancel / Withdraw) order yang masih OPEN/PARTIAL.
+ * DELETE /api/trade/orders/:orderId atau POST /api/trade/orders/:orderId/cancel
+ */
+export async function handleCancelOrder(req, res, next) {
+  try {
+    const { orderId } = req.params;
+    const {
+      dryRun = false,
+      switchAccountTo = null,
+      expectedAccountType = null,
+      headless = true,
+    } = req.body || {};
+
+    normalizeOrderId(orderId);
+    const normalizedSwitch = normalizeAccountTypeInput(switchAccountTo);
+    const normalizedExpected = normalizeAccountTypeInput(expectedAccountType);
+
+    const result = await executeCancelOrder({
+      orderId,
+      dryRun: Boolean(dryRun),
+      switchAccountTo: normalizedSwitch,
+      expectedAccountType: normalizedExpected,
+      headless: headless !== false,
+    });
+
+    return res.status(200).json({
+      status: 'success',
+      message: result.dryRun
+        ? `Simulasi (dry-run) Cancel order ${result.orderId} berhasil divalidasi`
+        : `Order ${result.orderId} berhasil dibatalkan (${result.cancelResult?.status || 'CANCELLED'})`,
+      data: result,
+    });
+  } catch (error) {
+    error.customMessage = error.statusCode ? error.message : 'Gagal membatalkan order saham Stockbit';
     next(error);
   }
 }

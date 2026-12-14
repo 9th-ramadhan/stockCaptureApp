@@ -195,3 +195,96 @@ export async function getTradeOrderHistory(
   const [rows] = await dbPool.query(sql, params);
   return rows;
 }
+
+/**
+ * Memperbarui catatan transaksi lokal berdasarkan `stockbit_order_id`
+ * setelah proses Amend atau Cancel di Stockbit.
+ *
+ * @param {Object} params
+ * @param {string} params.stockbitOrderId
+ * @param {string|null} [params.newStockbitOrderId=null]
+ * @param {number|null} [params.price=null]
+ * @param {number|null} [params.lot=null]
+ * @param {number|null} [params.estimatedAmount=null]
+ * @param {string|null} [params.status=null]
+ * @param {string|null} [params.brokerMessage=null]
+ * @param {any} [params.rawResponse=null]
+ * @param {Object} [options={}]
+ * @param {import('mysql2/promise').Pool} [options.dbPool=pool]
+ * @returns {Promise<{ updated: boolean, affectedRows: number, stockbitOrderId: string }>}
+ */
+export async function updateTradeOrderByStockbitId(
+  {
+    stockbitOrderId,
+    newStockbitOrderId = null,
+    price = null,
+    lot = null,
+    estimatedAmount = null,
+    status = null,
+    brokerMessage = null,
+    rawResponse = null,
+  },
+  { dbPool = pool } = {}
+) {
+  const targetId = stockbitOrderId !== null && stockbitOrderId !== undefined ? String(stockbitOrderId).trim() : '';
+  if (!targetId) {
+    return { updated: false, affectedRows: 0, stockbitOrderId: '' };
+  }
+
+  const sets = [];
+  const params = [];
+
+  if (newStockbitOrderId !== null && newStockbitOrderId !== undefined && String(newStockbitOrderId).trim() !== '') {
+    sets.push('stockbit_order_id = ?');
+    params.push(String(newStockbitOrderId).trim().slice(0, 64));
+  }
+  if (price !== null && price !== undefined && Number.isFinite(Number(price)) && Number(price) > 0) {
+    sets.push('price = ?');
+    params.push(Math.round(Number(price)));
+  }
+  if (lot !== null && lot !== undefined && Number.isFinite(Number(lot)) && Number(lot) > 0) {
+    sets.push('lot = ?');
+    params.push(Math.round(Number(lot)));
+  }
+  if (estimatedAmount !== null && estimatedAmount !== undefined && Number.isFinite(Number(estimatedAmount))) {
+    sets.push('estimated_amount = ?');
+    params.push(Number(Number(estimatedAmount).toFixed(2)));
+  }
+  if (status !== null && status !== undefined && String(status).trim() !== '') {
+    sets.push('status = ?');
+    params.push(String(status).trim().slice(0, 32));
+  }
+  if (brokerMessage !== null && brokerMessage !== undefined && String(brokerMessage).trim() !== '') {
+    sets.push('broker_message = ?');
+    params.push(String(brokerMessage).trim().slice(0, 500));
+  }
+  if (rawResponse !== null && rawResponse !== undefined) {
+    try {
+      const serialized = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);
+      sets.push('raw_response = ?');
+      params.push(serialized);
+    } catch {
+      // Abaikan jika gagal serialize
+    }
+  }
+
+  if (sets.length === 0) {
+    return { updated: false, affectedRows: 0, stockbitOrderId: targetId };
+  }
+
+  params.push(targetId);
+  const sql = `UPDATE trade_orders SET ${sets.join(', ')} WHERE stockbit_order_id = ?`;
+  const [result] = await dbPool.query(sql, params);
+
+  const affectedRows = Number(result?.affectedRows || 0);
+  const effectiveId =
+    newStockbitOrderId !== null && newStockbitOrderId !== undefined && String(newStockbitOrderId).trim() !== ''
+      ? String(newStockbitOrderId).trim()
+      : targetId;
+
+  return {
+    updated: affectedRows > 0,
+    affectedRows,
+    stockbitOrderId: effectiveId,
+  };
+}

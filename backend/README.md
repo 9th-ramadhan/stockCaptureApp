@@ -790,6 +790,16 @@ Service di [stockbitTradeService.js](file:///d:/UserData/user/Code/stockCaptureA
 - **`POST /trade/account/switch`:** Mengubah jenis akun (`{ "accountType": "VIRTUAL" | "REAL" }`) **hanya** ketika diminta secara eksplisit.
 - **`GET /trade/portfolio`:** Membaca daftar kepemilikan saham (`holdings`, `balanceLot`, `availableLot`, P/L) dan status akun aktif (`?includeOrders=true` opsional untuk ikut mengambil daftar order).
 - **`GET /trade/orders`:** Mengambil daftar order aktif/riwayat hari ini dari `https://stockbit.com/trade/order`.
+- **`PATCH /trade/orders/:orderId`** *(atau `POST /trade/orders/:orderId/amend`)*: Mengubah (`Amend`) harga (`price`) dan/atau jumlah lot (`lot`) pada order yang masih berstatus `OPEN` / `PARTIAL` di `https://stockbit.com/trade/order` (mendukung `"dryRun": true`).
+  ```json
+  {
+    "price": 150,
+    "lot": 1,
+    "dryRun": true,
+    "expectedAccountType": "VIRTUAL"
+  }
+  ```
+- **`DELETE /trade/orders/:orderId`** *(atau `POST /trade/orders/:orderId/cancel`)*: Membatalkan (`Cancel` / `Withdraw`) order yang masih berstatus `OPEN` / `PARTIAL` di `https://stockbit.com/trade/order` (mendukung `"dryRun": true`).
 - **`POST /trade/buy`:** Membuka `https://stockbit.com/symbol/{symbol}`, membuka modal pembelian (`[data-cy="company-buy-button"]`), mengatur `price` & `lot`, lalu mengeksekusi (atau simulasi dengan `"dryRun": true`).
   ```json
   {

@@ -6,6 +6,8 @@ import {
   handleGetOrders,
   handleBuyStock,
   handleSellStock,
+  handleAmendOrder,
+  handleCancelOrder,
   handleGetTradeHistory,
 } from '../controllers/tradeController.js';
 
@@ -22,6 +24,12 @@ router.get('/trade/orders', handleGetOrders);
 // Eksekusi transaksi Beli (/symbol/:code) & Jual (/trade/portfolio -> tombol x)
 router.post('/trade/buy', handleBuyStock);
 router.post('/trade/sell', handleSellStock);
+
+// Amend & Cancel order aktif (/trade/order)
+router.patch('/trade/orders/:orderId', handleAmendOrder);
+router.post('/trade/orders/:orderId/amend', handleAmendOrder);
+router.delete('/trade/orders/:orderId', handleCancelOrder);
+router.post('/trade/orders/:orderId/cancel', handleCancelOrder);
 
 // Riwayat log transaksi lokal (MySQL trade_orders)
 router.get('/trade/history', handleGetTradeHistory);

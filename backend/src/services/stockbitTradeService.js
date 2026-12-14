@@ -1,4 +1,4 @@
-import { saveTradeOrder } from '../models/tradeModel.js';
+import { saveTradeOrder, updateTradeOrderByStockbitId } from '../models/tradeModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import {
   openBrowserSession,
@@ -485,6 +485,125 @@ export function validateSellEligibility({ symbol, lot, holdings }) {
   return owned;
 }
 
+const MANAGEABLE_ORDER_STATUSES = ['OPEN', 'PARTIAL', 'PARTIAL_MATCH', 'PARTIALLY_MATCHED', 'PENDING'];
+
+/**
+ * Menormalisasi dan memvalidasi ID order Stockbit.
+ *
+ * @param {unknown} orderId
+ * @returns {string}
+ */
+export function normalizeOrderId(orderId) {
+  const cleaned = orderId !== null && orderId !== undefined ? String(orderId).trim() : '';
+  if (!cleaned || !/^[A-Za-z0-9_-]{1,64}$/.test(cleaned)) {
+    throw createHttpError(
+      'Parameter orderId tidak valid.',
+      400,
+      'INVALID_ORDER_ID'
+    );
+  }
+  return cleaned;
+}
+
+/**
+ * Memvalidasi parameter perubahan order (Amend): wajib mengisi minimal `price` atau `lot`.
+ *
+ * @param {Object} params
+ * @param {string|number} params.orderId
+ * @param {number|string|null} [params.price=null]
+ * @param {number|string|null} [params.lot=null]
+ * @param {boolean} [params.allowNonStandardTick=false]
+ * @returns {{ orderId: string, price: number|null, lot: number|null }}
+ */
+export function validateAmendOrderParams({
+  orderId,
+  price = null,
+  lot = null,
+  allowNonStandardTick = false,
+} = {}) {
+  const normalizedId = normalizeOrderId(orderId);
+  const hasPrice = price !== null && price !== undefined && String(price).trim() !== '';
+  const hasLot = lot !== null && lot !== undefined && String(lot).trim() !== '';
+
+  if (!hasPrice && !hasLot) {
+    throw createHttpError(
+      'Minimal salah satu parameter price atau lot wajib diisi untuk Amend order.',
+      400,
+      'AMEND_FIELDS_REQUIRED'
+    );
+  }
+
+  let parsedPrice = null;
+  if (hasPrice) {
+    parsedPrice = Number(price);
+    if (!Number.isInteger(parsedPrice) || parsedPrice < 1) {
+      throw createHttpError('Harga saham (price) harus berupa bilangan bulat positif >= 1.', 400, 'INVALID_PRICE');
+    }
+    const tick = getIdxTickSize(parsedPrice);
+    if (!allowNonStandardTick && parsedPrice % tick !== 0) {
+      const lowerTick = Math.max(tick, Math.floor(parsedPrice / tick) * tick);
+      const upperTick = lowerTick + tick;
+      throw createHttpError(
+        `Harga ${parsedPrice} tidak sesuai fraksi harga BEI (kelipatan ${tick} untuk rentang harga ini). Gunakan ${lowerTick} atau ${upperTick}.`,
+        400,
+        'INVALID_TICK_SIZE',
+        { price: parsedPrice, tickSize: tick, nearestLower: lowerTick, nearestUpper: upperTick }
+      );
+    }
+  }
+
+  let parsedLot = null;
+  if (hasLot) {
+    parsedLot = Number(lot);
+    if (!Number.isInteger(parsedLot) || parsedLot < 1) {
+      throw createHttpError('Jumlah lot harus berupa bilangan bulat positif >= 1.', 400, 'INVALID_LOT');
+    }
+  }
+
+  return {
+    orderId: normalizedId,
+    price: parsedPrice,
+    lot: parsedLot,
+  };
+}
+
+/**
+ * Mencari order di daftar order Stockbit dan memvalidasi apakah statusnya masih bisa di-Amend atau di-Cancel.
+ *
+ * @param {{ orderId: string, orders: Array<Object>, actionType: 'AMEND'|'CANCEL' }} params
+ * @returns {Object}
+ */
+export function findManageableOrder({ orderId, orders, actionType = 'AMEND' }) {
+  const targetId = normalizeOrderId(orderId);
+  const list = Array.isArray(orders) ? orders : [];
+
+  const matched = list.find(
+    (o) => String(o?.id || '') === targetId || String(o?.marketOrderId || '') === targetId
+  );
+
+  if (!matched) {
+    throw createHttpError(
+      `Order dengan ID ${targetId} tidak ditemukan pada daftar order Stockbit hari ini.`,
+      404,
+      'ORDER_NOT_FOUND',
+      { orderId: targetId }
+    );
+  }
+
+  const statusUpper = String(matched.status || '').toUpperCase().trim();
+  if (!MANAGEABLE_ORDER_STATUSES.includes(statusUpper)) {
+    const isAmend = String(actionType).toUpperCase() === 'AMEND';
+    throw createHttpError(
+      `Order ${targetId} (${matched.action || ''} ${matched.symbol || ''}) berstatus ${statusUpper || 'UNKNOWN'} sehingga tidak dapat di-${isAmend ? 'Amend' : 'Cancel'}.`,
+      422,
+      isAmend ? 'ORDER_NOT_AMENDABLE' : 'ORDER_NOT_CANCELLABLE',
+      { orderId: targetId, status: statusUpper }
+    );
+  }
+
+  return matched;
+}
+
 async function gotoAndEnsureAuthenticated(page, url, waitUntil = 'domcontentloaded') {
   await page.goto(url, { waitUntil, timeout: 30000 });
   if (isAuthFlowUrl(page.url())) {
@@ -494,7 +613,7 @@ async function gotoAndEnsureAuthenticated(page, url, waitUntil = 'domcontentload
 
 function attachTradeApiCollector(page) {
   const apiUrls = [];
-  const postResponses = [];
+  const mutationResponses = [];
   let portfolioPayload = null;
   let ordersPayload = null;
   let registrationPayload = null;
@@ -503,7 +622,7 @@ function attachTradeApiCollector(page) {
   const onResponse = async (res) => {
     try {
       const url = typeof res.url === 'function' ? res.url() : '';
-      const method = typeof res.request === 'function' ? res.request().method() : 'GET';
+      const method = (typeof res.request === 'function' ? res.request().method() : 'GET').toUpperCase();
       const status = typeof res.status === 'function' ? res.status() : 200;
 
       if (url.includes('stockbit.com')) {
@@ -546,13 +665,20 @@ function attachTradeApiCollector(page) {
       }
 
       if (
-        method === 'POST' &&
+        ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) &&
         url.includes('stockbit.com') &&
         !url.includes('flipt.stockbit.com') &&
         !url.includes('clevertap') &&
-        (url.includes('order') || url.includes('trade') || url.includes('buy') || url.includes('sell') || url.includes('virtualtrading'))
+        (url.includes('order') ||
+          url.includes('trade') ||
+          url.includes('buy') ||
+          url.includes('sell') ||
+          url.includes('amend') ||
+          url.includes('cancel') ||
+          url.includes('withdraw') ||
+          url.includes('virtualtrading'))
       ) {
-        postResponses.push({
+        mutationResponses.push({
           url,
           method,
           status,
@@ -571,7 +697,8 @@ function attachTradeApiCollector(page) {
 
   return {
     getApiUrls: () => apiUrls,
-    getPostResponses: () => postResponses,
+    getMutationResponses: () => mutationResponses,
+    getPostResponses: () => mutationResponses,
     getPortfolioPayload: () => portfolioPayload,
     getOrdersPayload: () => ordersPayload,
     getRegistrationPayload: () => registrationPayload,
@@ -679,9 +806,10 @@ async function readOrdersFromDom(page) {
         const parts = itemText.split(/\s+/);
         const action = parts[0] ? parts[0].toUpperCase() : null;
         const symbol = parts[1] ? parts[1].toUpperCase() : null;
+        const rowKey = tr.getAttribute('data-row-key') || null;
         return {
-          id: null,
-          marketOrderId: null,
+          id: rowKey,
+          marketOrderId: rowKey,
           action,
           symbol,
           status: (cells[1] || '').toUpperCase() || null,
@@ -933,8 +1061,19 @@ async function closeActiveModalIfAny(page) {
   await new Promise((r) => setTimeout(r, 250));
 }
 
+const REJECTION_TOAST_REGEX =
+  /(tidak\s*diperolehkan|tidak\s*diizinkan|ditolak|gagal|rejected|insufficient|tidak\s*cukup|not\s*active|diluar\s*jam\s*pasar|outside\s*market|market\s*is\s*closed|error|invalid|melebihi|exceeds)/i;
+
+function isRejectionToastMessage(toastMessages = []) {
+  return Array.isArray(toastMessages) && toastMessages.some((msg) => REJECTION_TOAST_REGEX.test(String(msg || '')));
+}
+
 async function submitOrderAndCaptureResult(page, { side, symbol, collector, timeoutMs = 10000 }) {
-  const postCountBefore = collector.getPostResponses().length;
+  const getMutations =
+    typeof collector.getMutationResponses === 'function'
+      ? () => collector.getMutationResponses()
+      : () => collector.getPostResponses();
+  const postCountBefore = getMutations().length;
 
   const clickedPlaceOrder = await page.evaluate(() => {
     const modal = document.querySelector('.ant-modal-content');
@@ -964,7 +1103,7 @@ async function submitOrderAndCaptureResult(page, { side, symbol, collector, time
     const authErr = collector.getAuthError();
     if (authErr) throw authErr;
 
-    const posts = collector.getPostResponses();
+    const posts = getMutations();
     if (posts.length > postCountBefore) {
       capturedPost = posts[posts.length - 1];
       // Tunggu sebentar untuk menangkap pesan toast/status setelah response API
@@ -1071,7 +1210,7 @@ async function submitOrderAndCaptureResult(page, { side, symbol, collector, time
   const apiStatus = capturedPost?.status || null;
   const apiData = apiBody?.data && typeof apiBody.data === 'object' ? apiBody.data : apiBody;
 
-  if (apiStatus && apiStatus >= 400) {
+  if ((apiStatus && apiStatus >= 400) || (!apiStatus && isRejectionToastMessage(toastMessages))) {
     const errMsg = apiBody?.message || apiBody?.error || toastMessages.join('; ') || `HTTP ${apiStatus}`;
     throw createHttpError(
       `Order ${side} ${symbol} ditolak oleh Stockbit: ${errMsg}`,
@@ -1168,6 +1307,10 @@ export async function getTradingAccountStatus({ headless = true, _deps = {} } = 
   });
 }
 
+
+
+
+
 /**
  * Mengubah jenis akun trading secara eksplisit (HANYA jika parameter accountType diisi).
  *
@@ -1224,6 +1367,10 @@ export async function switchTradingAccount({ accountType, headless = true, _deps
     }
   });
 }
+
+
+
+
 
 /**
  * Membaca portofolio saham yang sedang dimiliki beserta status akun trading aktif.
@@ -1294,6 +1441,10 @@ export async function getTradingPortfolio({ headless = true, includeOrders = fal
   });
 }
 
+
+
+
+
 /**
  * Mengambil daftar order trading aktif/riwayat hari ini dari `https://stockbit.com/trade/order`.
  *
@@ -1348,6 +1499,10 @@ export async function getTradingOrders({ headless = true, _deps = {} } = {}) {
     }
   });
 }
+
+
+
+
 
 /**
  * Membeli saham melalui `https://stockbit.com/symbol/{SYMBOL}`.
@@ -1558,6 +1713,10 @@ export async function executeBuyOrder({
     }
   });
 }
+
+
+
+
 
 /**
  * Menjual saham yang sudah dimiliki melalui `https://stockbit.com/trade/portfolio`
@@ -1785,6 +1944,610 @@ export async function executeSellOrder({
           toastMessages: execution.toastMessages,
         },
         dbRecord: savedRecord,
+        executedAt: new Date().toISOString(),
+      };
+    } finally {
+      if (collector) collector.detach();
+      if (browser) {
+        await closeBrowserSessionFn(browser, isConnected, page ? [page] : []);
+      }
+    }
+  });
+}
+
+async function locateOrderRowActionButton(page, order, buttonLabelRegex) {
+  const targetId = String(order.id || order.marketOrderId || '');
+  return await page.evaluate(
+    ({ id, action, symbol, price, lotOrdered, labelSource, labelFlags }) => {
+      const regex = new RegExp(labelSource, labelFlags);
+      const table = document.querySelector('[data-cy="securities-order-table"]');
+      if (!table) return { foundRow: false, foundButton: false, enabled: false };
+
+      let row = id ? table.querySelector(`tbody tr[data-row-key="${id}"]`) : null;
+      if (!row) {
+        const rows = Array.from(table.querySelectorAll('tbody tr')).filter(
+          (tr) => !tr.classList.contains('ant-table-measure-row')
+        );
+        row = rows.find((tr) => {
+          const tds = Array.from(tr.querySelectorAll('td')).map((td) => (td.innerText || '').trim().replace(/\s+/g, ' '));
+          const itemMatches = tds[0]?.toUpperCase().includes(`${action || ''} ${symbol || ''}`.trim());
+          const rowPrice = Number(String(tds[2] || '').replace(/[^0-9]/g, '')) || 0;
+          const rowLot = Number(String(tds[3] || '').replace(/[^0-9]/g, '')) || 0;
+          return itemMatches && rowPrice === Number(price) && rowLot === Number(lotOrdered);
+        });
+      }
+
+      if (!row) return { foundRow: false, foundButton: false, enabled: false };
+      const btn = Array.from(row.querySelectorAll('button')).find((b) => regex.test((b.innerText || '').trim()));
+      if (!btn) return { foundRow: true, foundButton: false, enabled: false };
+
+      return {
+        foundRow: true,
+        foundButton: true,
+        enabled: !btn.disabled,
+        buttonText: (btn.innerText || '').trim(),
+      };
+    },
+    {
+      id: targetId,
+      action: order.action,
+      symbol: order.symbol,
+      price: order.price,
+      lotOrdered: order.lotOrdered,
+      labelSource: buttonLabelRegex.source,
+      labelFlags: buttonLabelRegex.flags,
+    }
+  );
+}
+
+async function clickOrderRowActionButton(page, order, buttonLabelRegex) {
+  const targetId = String(order.id || order.marketOrderId || '');
+  return await page.evaluate(
+    ({ id, action, symbol, price, lotOrdered, labelSource, labelFlags }) => {
+      const regex = new RegExp(labelSource, labelFlags);
+      const table = document.querySelector('[data-cy="securities-order-table"]');
+      if (!table) return { clicked: false };
+
+      let row = id ? table.querySelector(`tbody tr[data-row-key="${id}"]`) : null;
+      if (!row) {
+        const rows = Array.from(table.querySelectorAll('tbody tr')).filter(
+          (tr) => !tr.classList.contains('ant-table-measure-row')
+        );
+        row = rows.find((tr) => {
+          const tds = Array.from(tr.querySelectorAll('td')).map((td) => (td.innerText || '').trim().replace(/\s+/g, ' '));
+          const itemMatches = tds[0]?.toUpperCase().includes(`${action || ''} ${symbol || ''}`.trim());
+          const rowPrice = Number(String(tds[2] || '').replace(/[^0-9]/g, '')) || 0;
+          const rowLot = Number(String(tds[3] || '').replace(/[^0-9]/g, '')) || 0;
+          return itemMatches && rowPrice === Number(price) && rowLot === Number(lotOrdered);
+        });
+      }
+
+      if (!row) return { clicked: false, reason: 'ROW_NOT_FOUND' };
+      const btn = Array.from(row.querySelectorAll('button')).find((b) => regex.test((b.innerText || '').trim()));
+      if (!btn || btn.disabled) return { clicked: false, reason: 'BUTTON_NOT_FOUND_OR_DISABLED' };
+
+      btn.scrollIntoView({ block: 'center' });
+      btn.click();
+      return { clicked: true };
+    },
+    {
+      id: targetId,
+      action: order.action,
+      symbol: order.symbol,
+      price: order.price,
+      lotOrdered: order.lotOrdered,
+      labelSource: buttonLabelRegex.source,
+      labelFlags: buttonLabelRegex.flags,
+    }
+  );
+}
+
+/**
+ * Mengubah (Amend) harga dan/atau jumlah lot pada order yang masih OPEN/PARTIAL di `https://stockbit.com/trade/order`.
+ * Tidak pernah mengubah status akun secara implisit kecuali `switchAccountTo` diberikan.
+ *
+ * @param {Object} params
+ * @param {string|number} params.orderId
+ * @param {number|null} [params.price=null]
+ * @param {number|null} [params.lot=null]
+ * @param {boolean} [params.dryRun=false]
+ * @param {'VIRTUAL'|'REAL'|null} [params.switchAccountTo=null]
+ * @param {'VIRTUAL'|'REAL'|null} [params.expectedAccountType=null]
+ * @param {boolean} [params.allowNonStandardTick=false]
+ * @param {boolean} [params.headless=true]
+ * @param {boolean} [params.persistToDb=true]
+ * @param {Object} [params._deps={}]
+ * @returns {Promise<Object>}
+ */
+export async function executeAmendOrder({
+  orderId,
+  price = null,
+  lot = null,
+  dryRun = false,
+  switchAccountTo = null,
+  expectedAccountType = null,
+  allowNonStandardTick = false,
+  headless = true,
+  persistToDb = true,
+  _deps = {},
+} = {}) {
+  const validated = validateAmendOrderParams({
+    orderId,
+    price,
+    lot,
+    allowNonStandardTick,
+  });
+  const requestedSwitch = normalizeAccountTypeInput(switchAccountTo);
+  const expectedType = normalizeAccountTypeInput(expectedAccountType);
+
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    closeBrowserSessionFn = closeBrowserSession,
+    applyCookiesFn = applyCookies,
+    updateTradeOrderByStockbitIdFn = updateTradeOrderByStockbitId,
+  } = _deps;
+
+  return await withTradeLock(async () => {
+    let browser;
+    let page;
+    let isConnected = false;
+    let collector = null;
+
+    try {
+      ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
+      page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
+      if (!isConnected) {
+        await applyCookiesFn(page);
+      }
+
+      collector = attachTradeApiCollector(page);
+      await gotoAndEnsureAuthenticated(page, ORDERS_URL);
+      await page.waitForSelector('[data-cy="securities-order-table"]', { timeout: 20000 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 1800));
+
+      const authErr = collector.getAuthError();
+      if (authErr) throw authErr;
+
+      let accountStatus = await inspectAccountStatusOnPage(page, collector);
+      let switchedAccount = false;
+
+      if (requestedSwitch) {
+        const switchRes = await switchTradingAccountOnPage(page, collector, requestedSwitch);
+        switchedAccount = switchRes.switched;
+        accountStatus = switchRes.accountStatus;
+      }
+
+      checkAccountTypeGuard({
+        currentAccountType: accountStatus.accountType,
+        expectedAccountType: expectedType,
+      });
+
+      const orders = parseOrdersApiPayload(collector.getOrdersPayload()) || (await readOrdersFromDom(page));
+      const orderBefore = findManageableOrder({
+        orderId: validated.orderId,
+        orders,
+        actionType: 'AMEND',
+      });
+
+      const targetPrice = validated.price ?? Number(orderBefore.price);
+      const targetLot = validated.lot ?? Number(orderBefore.lotOrdered);
+      const side = orderBefore.action === 'SELL' ? 'SELL' : 'BUY';
+
+      const clickRes = await clickOrderRowActionButton(page, orderBefore, /^amend$/i);
+      if (!clickRes.clicked) {
+        throw createHttpError(
+          `Tombol Amend untuk order ${validated.orderId} tidak ditemukan atau nonaktif pada ${ORDERS_URL}.`,
+          422,
+          'AMEND_BUTTON_NOT_FOUND',
+          clickRes
+        );
+      }
+
+      await page.waitForSelector('.ant-modal-content', { timeout: 10000 });
+      await new Promise((r) => setTimeout(r, 800));
+
+      const { priceHandle, lotHandle, priceMeta, lotMeta } = await locateTransactionModalInputs(page, side);
+      if (!allowNonStandardTick && priceMeta?.step > 1 && targetPrice % priceMeta.step !== 0) {
+        await closeActiveModalIfAny(page);
+        throw createHttpError(
+          `Harga ${targetPrice} tidak sesuai step tick Stockbit (${priceMeta.step}) untuk ${orderBefore.symbol}.`,
+          400,
+          'INVALID_TICK_SIZE'
+        );
+      }
+
+      if (
+        side === 'SELL' &&
+        lotMeta?.ariaValueMax !== null &&
+        lotMeta?.ariaValueMax !== '' &&
+        Number.isFinite(Number(lotMeta.ariaValueMax)) &&
+        targetLot > Number(lotMeta.ariaValueMax)
+      ) {
+        await closeActiveModalIfAny(page);
+        throw createHttpError(
+          `Jumlah lot amend (${targetLot} lot) melebihi batas maksimal tersedia (${lotMeta.ariaValueMax} lot) untuk ${orderBefore.symbol}.`,
+          422,
+          'INSUFFICIENT_LOT'
+        );
+      }
+
+      const appliedPrice = await setAntInputNumberValue(page, priceHandle, targetPrice);
+      const appliedLot = await setAntInputNumberValue(page, lotHandle, targetLot);
+      const modalSummary = await readModalSummary(page);
+      const estimatedAmount = parseLocaleNumber(modalSummary?.amountText) ?? targetPrice * targetLot * 100;
+
+      if (dryRun) {
+        await closeActiveModalIfAny(page);
+        return {
+          success: true,
+          dryRun: true,
+          action: 'AMEND',
+          orderId: validated.orderId,
+          targetUrl: ORDERS_URL,
+          accountStatus,
+          switchedAccount,
+          orderBefore,
+          requestedAmend: {
+            price: targetPrice,
+            lot: targetLot,
+          },
+          appliedForm: {
+            price: appliedPrice.numericValue,
+            lot: appliedLot.numericValue,
+            amountText: modalSummary?.amountText || null,
+            estimatedAmount,
+            placeOrderEnabled: modalSummary?.placeOrderEnabled ?? false,
+          },
+          marketSession: getMarketSession(),
+          executedAt: new Date().toISOString(),
+        };
+      }
+
+      if (!modalSummary?.placeOrderEnabled) {
+        await closeActiveModalIfAny(page);
+        throw createHttpError(
+          `Tombol Place Order tidak aktif untuk Amend order ${validated.orderId} (${targetLot} lot @ ${targetPrice}).`,
+          422,
+          'PLACE_ORDER_DISABLED',
+          { modalSummary }
+        );
+      }
+
+      const execution = await submitOrderAndCaptureResult(page, {
+        side: `AMEND_${side}`,
+        symbol: orderBefore.symbol || validated.orderId,
+        collector,
+      });
+
+      const newOrderId =
+        execution.stockbitOrderId && execution.stockbitOrderId !== validated.orderId
+          ? execution.stockbitOrderId
+          : null;
+
+      let dbUpdate = null;
+      if (persistToDb) {
+        dbUpdate = await updateTradeOrderByStockbitIdFn({
+          stockbitOrderId: validated.orderId,
+          newStockbitOrderId: newOrderId,
+          price: targetPrice,
+          lot: targetLot,
+          estimatedAmount,
+          status: execution.orderStatus === 'UNKNOWN' ? 'AMENDED' : execution.orderStatus,
+          brokerMessage: execution.brokerMessage,
+          rawResponse: execution.stockbitResponse || { toastMessages: execution.toastMessages },
+        });
+      }
+
+      return {
+        success: true,
+        dryRun: false,
+        action: 'AMEND',
+        orderId: validated.orderId,
+        newOrderId: newOrderId || validated.orderId,
+        targetUrl: ORDERS_URL,
+        accountStatus,
+        switchedAccount,
+        orderBefore,
+        amendedOrder: {
+          symbol: orderBefore.symbol,
+          side,
+          price: targetPrice,
+          lot: targetLot,
+          estimatedAmount,
+          status: execution.orderStatus,
+          stockbitOrderId: execution.stockbitOrderId || validated.orderId,
+          brokerMessage: execution.brokerMessage,
+          confirmedSecondaryDialog: execution.confirmedSecondaryDialog,
+          toastMessages: execution.toastMessages,
+        },
+        dbUpdate,
+        executedAt: new Date().toISOString(),
+      };
+    } finally {
+      if (collector) collector.detach();
+      if (browser) {
+        await closeBrowserSessionFn(browser, isConnected, page ? [page] : []);
+      }
+    }
+  });
+}
+
+/**
+ * Membatalkan (Cancel / Withdraw) order yang masih OPEN/PARTIAL di `https://stockbit.com/trade/order`.
+ * Tidak pernah mengubah status akun secara implisit kecuali `switchAccountTo` diberikan.
+ *
+ * @param {Object} params
+ * @param {string|number} params.orderId
+ * @param {boolean} [params.dryRun=false]
+ * @param {'VIRTUAL'|'REAL'|null} [params.switchAccountTo=null]
+ * @param {'VIRTUAL'|'REAL'|null} [params.expectedAccountType=null]
+ * @param {boolean} [params.headless=true]
+ * @param {boolean} [params.persistToDb=true]
+ * @param {Object} [params._deps={}]
+ * @returns {Promise<Object>}
+ */
+export async function executeCancelOrder({
+  orderId,
+  dryRun = false,
+  switchAccountTo = null,
+  expectedAccountType = null,
+  headless = true,
+  persistToDb = true,
+  _deps = {},
+} = {}) {
+  const normalizedOrderId = normalizeOrderId(orderId);
+  const requestedSwitch = normalizeAccountTypeInput(switchAccountTo);
+  const expectedType = normalizeAccountTypeInput(expectedAccountType);
+
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    closeBrowserSessionFn = closeBrowserSession,
+    applyCookiesFn = applyCookies,
+    updateTradeOrderByStockbitIdFn = updateTradeOrderByStockbitId,
+  } = _deps;
+
+  return await withTradeLock(async () => {
+    let browser;
+    let page;
+    let isConnected = false;
+    let collector = null;
+
+    try {
+      ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
+      page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
+      if (!isConnected) {
+        await applyCookiesFn(page);
+      }
+
+      collector = attachTradeApiCollector(page);
+      await gotoAndEnsureAuthenticated(page, ORDERS_URL);
+      await page.waitForSelector('[data-cy="securities-order-table"]', { timeout: 20000 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 1800));
+
+      const authErr = collector.getAuthError();
+      if (authErr) throw authErr;
+
+      let accountStatus = await inspectAccountStatusOnPage(page, collector);
+      let switchedAccount = false;
+
+      if (requestedSwitch) {
+        const switchRes = await switchTradingAccountOnPage(page, collector, requestedSwitch);
+        switchedAccount = switchRes.switched;
+        accountStatus = switchRes.accountStatus;
+      }
+
+      checkAccountTypeGuard({
+        currentAccountType: accountStatus.accountType,
+        expectedAccountType: expectedType,
+      });
+
+      const orders = parseOrdersApiPayload(collector.getOrdersPayload()) || (await readOrdersFromDom(page));
+      const orderBefore = findManageableOrder({
+        orderId: normalizedOrderId,
+        orders,
+        actionType: 'CANCEL',
+      });
+
+      const cancelBtnCheck = await locateOrderRowActionButton(page, orderBefore, /^cancel$/i);
+      if (!cancelBtnCheck.foundRow || !cancelBtnCheck.foundButton || !cancelBtnCheck.enabled) {
+        throw createHttpError(
+          `Tombol Cancel untuk order ${normalizedOrderId} tidak ditemukan atau nonaktif pada ${ORDERS_URL}.`,
+          422,
+          'CANCEL_BUTTON_NOT_FOUND',
+          cancelBtnCheck
+        );
+      }
+
+      if (dryRun) {
+        return {
+          success: true,
+          dryRun: true,
+          action: 'CANCEL',
+          orderId: normalizedOrderId,
+          targetUrl: ORDERS_URL,
+          accountStatus,
+          switchedAccount,
+          orderBefore,
+          cancelButtonAvailable: true,
+          marketSession: getMarketSession(),
+          executedAt: new Date().toISOString(),
+        };
+      }
+
+      const getMutations =
+        typeof collector.getMutationResponses === 'function'
+          ? () => collector.getMutationResponses()
+          : () => collector.getPostResponses();
+      const mutationCountBefore = getMutations().length;
+
+      const clickRes = await clickOrderRowActionButton(page, orderBefore, /^cancel$/i);
+      if (!clickRes.clicked) {
+        throw createHttpError(
+          `Gagal mengklik tombol Cancel untuk order ${normalizedOrderId}.`,
+          422,
+          'CANCEL_CLICK_FAILED',
+          clickRes
+        );
+      }
+
+      let confirmedDialog = false;
+      const start = Date.now();
+      const toastSet = new Set();
+      let capturedMutation = null;
+
+      while (Date.now() - start < 10000) {
+        const authErrLoop = collector.getAuthError();
+        if (authErrLoop) throw authErrLoop;
+
+        const mutations = getMutations();
+        if (mutations.length > mutationCountBefore) {
+          capturedMutation = mutations[mutations.length - 1];
+          await new Promise((r) => setTimeout(r, 450));
+        }
+
+        const uiState = await page.evaluate((targetId) => {
+          const toasts = Array.from(
+            document.querySelectorAll('.ant-message-notice-content, .ant-notification-notice-message, .ant-notification-notice-description')
+          )
+            .map((el) => (el.innerText || '').trim())
+            .filter(Boolean);
+
+          const popups = Array.from(document.querySelectorAll('.ant-modal-content, .ant-popover-inner, [role="dialog"]')).filter(
+            (el) => {
+              const s = getComputedStyle(el);
+              return s.display !== 'none' && s.visibility !== 'hidden';
+            }
+          );
+
+          const hasPinInput = popups.some(
+            (m) =>
+              Boolean(m.querySelector('input[type="password"], input[placeholder*="pin" i], input[name*="pin" i]')) ||
+              /masukkan\s*pin|enter\s*pin|trading\s*pin/i.test(m.innerText || '')
+          );
+
+          let confirmBtnText = null;
+          if (popups.length > 0) {
+            const topPopup = popups[popups.length - 1];
+            const btns = Array.from(topPopup.querySelectorAll('button')).filter((b) => !b.disabled);
+            const confirmCandidate = btns.find((b) => {
+              const t = (b.innerText || '').trim();
+              if (/^(no|tidak|back|kembali|close|tutup|batal|dismiss)$/i.test(t)) return false;
+              return /^(yes|ya|ok|confirm|konfirmasi|cancel\s*order|withdraw|submit|hapus|cancel)$/i.test(t) ||
+                b.classList.contains('ant-btn-primary') ||
+                b.classList.contains('ant-btn-dangerous');
+            });
+            if (confirmCandidate) {
+              confirmBtnText = (confirmCandidate.innerText || '').trim();
+            }
+          }
+
+          const row = document.querySelector(`[data-cy="securities-order-table"] tbody tr[data-row-key="${targetId}"]`);
+          const rowStillCancelable = row
+            ? Array.from(row.querySelectorAll('button')).some((b) => /^cancel$/i.test((b.innerText || '').trim()))
+            : false;
+
+          return {
+            toasts,
+            popupCount: popups.length,
+            hasPinInput,
+            confirmBtnText,
+            rowStillCancelable,
+          };
+        }, normalizedOrderId);
+
+        for (const t of uiState.toasts) {
+          toastSet.add(t);
+        }
+
+        if (uiState.hasPinInput) {
+          await closeActiveModalIfAny(page);
+          throw createHttpError(
+            `Akun Real memerlukan input Trading PIN Stockbit untuk membatalkan order ${normalizedOrderId}.`,
+            422,
+            'REQUIRES_TRADING_PIN'
+          );
+        }
+
+        if (uiState.confirmBtnText && !confirmedDialog && !capturedMutation) {
+          confirmedDialog = true;
+          await page.evaluate((btnText) => {
+            const popups = Array.from(document.querySelectorAll('.ant-modal-content, .ant-popover-inner, [role="dialog"]')).filter(
+              (el) => {
+                const s = getComputedStyle(el);
+                return s.display !== 'none' && s.visibility !== 'hidden';
+              }
+            );
+            const topPopup = popups[popups.length - 1];
+            if (!topPopup) return;
+            const btn = Array.from(topPopup.querySelectorAll('button')).find(
+              (b) => !b.disabled && (b.innerText || '').trim() === btnText
+            );
+            if (btn) btn.click();
+          }, uiState.confirmBtnText);
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+
+        if (capturedMutation && (uiState.popupCount === 0 || uiState.toasts.length > 0 || !uiState.rowStillCancelable)) {
+          break;
+        }
+
+        if (!uiState.rowStillCancelable && toastSet.size > 0) {
+          break;
+        }
+
+        await new Promise((r) => setTimeout(r, 250));
+      }
+
+      const toastMessages = Array.from(toastSet);
+      const apiBody = capturedMutation?.body || null;
+      const apiStatus = capturedMutation?.status || null;
+      const apiData = apiBody?.data && typeof apiBody.data === 'object' ? apiBody.data : apiBody;
+
+      if ((apiStatus && apiStatus >= 400) || (!apiStatus && isRejectionToastMessage(toastMessages))) {
+        const errMsg = apiBody?.message || apiBody?.error || toastMessages.join('; ') || `HTTP ${apiStatus}`;
+        throw createHttpError(
+          `Pembatalan order ${normalizedOrderId} ditolak oleh Stockbit: ${errMsg}`,
+          422,
+          'STOCKBIT_CANCEL_REJECTED',
+          { httpStatus: apiStatus, stockbitResponse: apiBody, toastMessages }
+        );
+      }
+
+      const finalStatus =
+        (apiData?.status ? String(apiData.status).toUpperCase().trim() : null) || 'CANCELLED';
+      const brokerMessage =
+        apiBody?.message || toastMessages.join('; ') || 'Order berhasil dibatalkan di Stockbit';
+
+      let dbUpdate = null;
+      if (persistToDb) {
+        dbUpdate = await updateTradeOrderByStockbitIdFn({
+          stockbitOrderId: normalizedOrderId,
+          status: finalStatus,
+          brokerMessage,
+          rawResponse: apiBody || { toastMessages },
+        });
+      }
+
+      return {
+        success: true,
+        dryRun: false,
+        action: 'CANCEL',
+        orderId: normalizedOrderId,
+        targetUrl: ORDERS_URL,
+        accountStatus,
+        switchedAccount,
+        orderBefore,
+        cancelResult: {
+          status: finalStatus,
+          httpStatus: apiStatus,
+          confirmedDialog,
+          brokerMessage,
+          toastMessages,
+        },
+        dbUpdate,
         executedAt: new Date().toISOString(),
       };
     } finally {
