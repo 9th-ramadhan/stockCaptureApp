@@ -113,6 +113,7 @@ backend/
 ├── database/
 │   ├── 02_alter_realtime_support.sql    # Migrasi incremental (market_session & index)
 │   ├── 03_staging_and_summary.sql       # Migrasi tabel staging Orderbook & ringkasan sesi
+│   ├── 04_trade_orders.sql              # Migrasi tabel log riwayat order beli/jual saham
 │   ├── backup.js                        # Backup SQL dump via mysqldump (`npm run db:backup`)
 │   ├── fresh.js                         # Backup SQL + DROP + migrate ulang (`npm run db:fresh`)
 │   ├── migrate.js                       # Runner migrasi otomatis
@@ -128,14 +129,17 @@ backend/
 │   │   └── db.js                        # MySQL connection pool
 │   ├── controllers/
 │   │   ├── healthController.js          # Handler /api/health dan /api/db-check
-│   │   └── stockController.js           # Handler REST API & SSE (/stream/orderbook/live)
+│   │   ├── stockController.js           # Handler REST API & SSE (/stream/orderbook/live)
+│   │   └── tradeController.js           # Handler REST API jual/beli saham & status akun Stockbit
 │   ├── middlewares/
 │   │   └── errorHandler.js              # Centralized error & 404 handler (auto-detect 401)
 │   ├── models/
-│   │   └── stockModel.js                # Bulk insert transaksional, staging ETL & query sesi
+│   │   ├── stockModel.js                # Bulk insert transaksional, staging ETL & query sesi
+│   │   └── tradeModel.js                # Pencatatan & query riwayat transaksi (`trade_orders`)
 │   ├── routes/
 │   │   ├── healthRoutes.js              # Definisi rute health & db-check
-│   │   └── stockRoutes.js               # Definisi rute streaming, capture, sessions, & auth
+│   │   ├── stockRoutes.js               # Definisi rute streaming, capture, sessions, & auth
+│   │   └── tradeRoutes.js               # Definisi rute trading saham & portofolio Stockbit
 │   ├── scripts/
 │   │   ├── runnerHelper.js              # Helper jam trading, argumen CLI & ringkasan batch
 │   │   ├── runOrderbookStream.js        # Runner penjadwalan Orderbook stream (09:55 WITA)
@@ -149,7 +153,8 @@ backend/
 │   │   ├── authCookieService.js         # Manajemen cookies.json, OTP guard & sesi Stockbit
 │   │   ├── orderbookStreamService.js    # CDP WebSocket, orderbookEvents (SSE) & flush 30s
 │   │   ├── orderbookScraperService.js   # Scraper snapshot Orderbook & daftar Watchlist
-│   │   └── brokerSummaryScraperService.js # Scraper Broker Summary harian & rentang historis
+│   │   ├── brokerSummaryScraperService.js # Scraper Broker Summary harian & rentang historis
+│   │   └── stockbitTradeService.js      # Service jual/beli saham, status akun & portofolio Stockbit
 │   ├── utils/
 │   │   ├── formatters.js                # Parser angka singkatan, tanggal & validator SQL date
 │   │   ├── marketScheduleHelper.js      # Penentu sesi bursa BEI & kalender hari bursa WITA
@@ -774,6 +779,38 @@ Detail snapshot Orderbook dan Broker Summary lengkap suatu sesi.
 - **`GET /health`:** Mengecek status server Express (`status: "OK"`).
 - **`GET /db-check`:** Menguji koneksi pool MySQL (`SELECT NOW(), DATABASE()`).
 - **`POST /auth/save-session` (atau `GET /auth/save-session`, `POST /auth/login`):** Membuka sesi login interaktif untuk memperbarui `cookies.json`.
+
+---
+
+### 5. Trading Saham Stockbit (`Virtual` / `Real` Account)
+
+Service di [stockbitTradeService.js](file:///d:/UserData/user/Code/stockCaptureApp/backend/src/services/stockbitTradeService.js) mendukung pengecekan status akun aktif tanpa mengubahnya secara implisit, validasi aturan kepemilikan saham akun reguler sebelum penjualan, serta pencatatan ke tabel `trade_orders`.
+
+- **`GET /trade/account`:** Membaca status akun trading aktif saat ini (`VIRTUAL` / `REAL`) beserta saldo, nilai investasi, dan ekuitas tanpa mengubah jenis akun.
+- **`POST /trade/account/switch`:** Mengubah jenis akun (`{ "accountType": "VIRTUAL" | "REAL" }`) **hanya** ketika diminta secara eksplisit.
+- **`GET /trade/portfolio`:** Membaca daftar kepemilikan saham (`holdings`, `balanceLot`, `availableLot`, P/L) dan status akun aktif (`?includeOrders=true` opsional untuk ikut mengambil daftar order).
+- **`GET /trade/orders`:** Mengambil daftar order aktif/riwayat hari ini dari `https://stockbit.com/trade/order`.
+- **`POST /trade/buy`:** Membuka `https://stockbit.com/symbol/{symbol}`, membuka modal pembelian (`[data-cy="company-buy-button"]`), mengatur `price` & `lot`, lalu mengeksekusi (atau simulasi dengan `"dryRun": true`).
+  ```json
+  {
+    "symbol": "BBCA",
+    "price": 5800,
+    "lot": 1,
+    "dryRun": true,
+    "expectedAccountType": "VIRTUAL"
+  }
+  ```
+- **`POST /trade/sell`:** Membuka `https://stockbit.com/trade/portfolio`, memvalidasi bahwa emiten sudah dimiliki (`lot <= availableLot`), mengklik tombol `x` (`[data-cy="porto-list-button-close"]`) pada baris emiten tersebut, lalu mengatur `lot` & `price`.
+  ```json
+  {
+    "symbol": "AXIO",
+    "price": 155,
+    "lot": 1,
+    "dryRun": true,
+    "expectedAccountType": "VIRTUAL"
+  }
+  ```
+- **`GET /trade/history`:** Mengambil riwayat eksekusi order lokal dari tabel MySQL `trade_orders` (`?stockCode=AXIO&side=BUY&accountType=VIRTUAL&limit=50&offset=0`).
 
 ---
 

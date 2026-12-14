@@ -1,0 +1,1797 @@
+import { saveTradeOrder } from '../models/tradeModel.js';
+import { getMarketSession } from '../utils/marketScheduleHelper.js';
+import {
+  openBrowserSession,
+  setupScraperPage,
+  closeBrowserSession,
+} from './browserService.js';
+import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
+
+const PORTFOLIO_URL = 'https://stockbit.com/trade/portfolio';
+const ORDERS_URL = 'https://stockbit.com/trade/order';
+
+let tradeQueueTail = Promise.resolve();
+
+/**
+ * Menjalankan operasi trading secara berurutan (single-flight lock) agar tab/modal
+ * tidak saling bertabrakan ketika beberapa request masuk bersamaan.
+ *
+ * @template T
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+export function withTradeLock(fn) {
+  const run = tradeQueueTail.then(fn, fn);
+  tradeQueueTail = run.catch(() => {});
+  return run;
+}
+
+function createHttpError(message, statusCode = 400, code = null, details = null) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  if (code) err.code = code;
+  if (details !== null) err.details = details;
+  return err;
+}
+
+function parseLocaleNumber(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  const str = String(raw).trim();
+  if (!str || str === '-' || str.toLowerCase() === 'n/a') return null;
+
+  const isNegative = str.startsWith('-') || (str.startsWith('(') && str.endsWith(')'));
+  let cleaned = str.replace(/[()%+\sRpIDR]/gi, '');
+  if (!cleaned) return null;
+
+  if (cleaned.includes('.') && cleaned.includes(',')) {
+    if (cleaned.lastIndexOf('.') < cleaned.lastIndexOf(',')) {
+      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      cleaned = cleaned.replace(/,/g, '');
+    }
+  } else if (cleaned.includes(',')) {
+    const parts = cleaned.split(',');
+    if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3)) {
+      cleaned = cleaned.replace(/,/g, '');
+    } else {
+      cleaned = cleaned.replace(',', '.');
+    }
+  } else if (cleaned.includes('.')) {
+    const parts = cleaned.split('.');
+    if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3)) {
+      cleaned = cleaned.replace(/\./g, '');
+    }
+  }
+
+  const num = Number(cleaned);
+  if (!Number.isFinite(num)) return null;
+  return isNegative ? -num : num;
+}
+
+/**
+ * Menormalisasi dan memvalidasi kode emiten BEI (4-6 karakter alfanumerik).
+ *
+ * @param {unknown} symbol
+ * @returns {string}
+ */
+export function normalizeStockSymbol(symbol) {
+  const cleaned = typeof symbol === 'string' ? symbol.trim().toUpperCase() : '';
+  if (!/^[A-Z0-9]{4,6}$/.test(cleaned)) {
+    throw createHttpError(
+      'Kode emiten saham wajib berupa 4-6 karakter huruf/angka yang valid (contoh: BBCA, AXIO).',
+      400,
+      'INVALID_SYMBOL'
+    );
+  }
+  return cleaned;
+}
+
+/**
+ * Mengembalikan fraksi harga (tick size) resmi BEI berdasarkan rentang harga saham.
+ *
+ * @param {number} price
+ * @returns {number}
+ */
+export function getIdxTickSize(price) {
+  const p = Number(price);
+  if (!Number.isFinite(p) || p <= 0) return 1;
+  if (p < 200) return 1;
+  if (p < 500) return 2;
+  if (p < 2000) return 5;
+  if (p < 5000) return 10;
+  return 25;
+}
+
+/**
+ * Memvalidasi parameter order jual/beli (symbol, side, price, lot, dan fraksi harga BEI).
+ *
+ * @param {Object} params
+ * @param {string} params.symbol
+ * @param {number|string} params.price
+ * @param {number|string} params.lot
+ * @param {'BUY'|'SELL'} params.side
+ * @param {boolean} [params.allowNonStandardTick=false]
+ * @param {number|null} [params.stepSize=null]
+ * @returns {{ symbol: string, side: 'BUY'|'SELL', price: number, lot: number, tickSize: number, estimatedGrossAmount: number }}
+ */
+export function validateOrderParams({
+  symbol,
+  price,
+  lot,
+  side,
+  allowNonStandardTick = false,
+  stepSize = null,
+}) {
+  const normalizedSymbol = normalizeStockSymbol(symbol);
+  const normalizedSide = typeof side === 'string' ? side.trim().toUpperCase() : '';
+  if (normalizedSide !== 'BUY' && normalizedSide !== 'SELL') {
+    throw createHttpError('Tipe transaksi (side) harus BUY atau SELL.', 400, 'INVALID_SIDE');
+  }
+
+  const parsedPrice = Number(price);
+  if (!Number.isInteger(parsedPrice) || parsedPrice < 1) {
+    throw createHttpError('Harga saham (price) harus berupa bilangan bulat positif >= 1.', 400, 'INVALID_PRICE');
+  }
+
+  const parsedLot = Number(lot);
+  if (!Number.isInteger(parsedLot) || parsedLot < 1) {
+    throw createHttpError('Jumlah lot harus berupa bilangan bulat positif >= 1.', 400, 'INVALID_LOT');
+  }
+
+  const resolvedTick =
+    stepSize !== null && stepSize !== undefined && Number.isInteger(Number(stepSize)) && Number(stepSize) > 0
+      ? Number(stepSize)
+      : getIdxTickSize(parsedPrice);
+
+  if (!allowNonStandardTick && parsedPrice % resolvedTick !== 0) {
+    const lowerTick = Math.max(resolvedTick, Math.floor(parsedPrice / resolvedTick) * resolvedTick);
+    const upperTick = lowerTick + resolvedTick;
+    throw createHttpError(
+      `Harga ${parsedPrice} tidak sesuai fraksi harga BEI (kelipatan ${resolvedTick} untuk rentang harga ini). Gunakan ${lowerTick} atau ${upperTick}.`,
+      400,
+      'INVALID_TICK_SIZE',
+      { price: parsedPrice, tickSize: resolvedTick, nearestLower: lowerTick, nearestUpper: upperTick }
+    );
+  }
+
+  return {
+    symbol: normalizedSymbol,
+    side: normalizedSide,
+    price: parsedPrice,
+    lot: parsedLot,
+    tickSize: resolvedTick,
+    estimatedGrossAmount: parsedPrice * parsedLot * 100,
+  };
+}
+
+/**
+ * Menormalisasi input jenis akun opsional.
+ * Mengembalikan `null` jika tidak ada input (artinya JANGAN ubah status akun).
+ *
+ * @param {unknown} value
+ * @returns {'VIRTUAL'|'REAL'|null}
+ */
+export function normalizeAccountTypeInput(value) {
+  if (value === null || value === undefined) return null;
+  const str = String(value).trim().toUpperCase();
+  if (!str) return null;
+  if (str === 'VIRTUAL' || str === 'REAL') return str;
+  throw createHttpError(
+    `Jenis akun trading tidak valid: "${value}". Nilai yang didukung hanya VIRTUAL atau REAL.`,
+    400,
+    'INVALID_ACCOUNT_TYPE'
+  );
+}
+
+/**
+ * Mendeteksi status akun trading Stockbit (VIRTUAL / REAL / UNKNOWN) dari sinyal
+ * localStorage, elemen DOM, URL API yang dipanggil halaman, dan status KYC.
+ *
+ * @param {Object} [signals={}]
+ * @returns {Object}
+ */
+export function detectTradingAccountStatusFromSignals({
+  localStorageAccountType = '',
+  localStorageBroker = '',
+  virtualBtnText = '',
+  headerText = '',
+  apiUrls = [],
+  modalSwitchText = '',
+  registrationCheck = null,
+} = {}) {
+  const lsType = String(localStorageAccountType || '').trim().toLowerCase();
+  const lsBroker = String(localStorageBroker || '').trim().toLowerCase();
+  const vBtn = String(virtualBtnText || '').trim();
+  const header = String(headerText || '').trim();
+  const switchTxt = String(modalSwitchText || '').trim();
+  const urlsLower = (Array.isArray(apiUrls) ? apiUrls : []).map((u) => String(u || '').toLowerCase());
+
+  let accountType = 'UNKNOWN';
+  let detectionSource = 'none';
+
+  if (lsType === 'virtual' || lsBroker === 'virtual') {
+    accountType = 'VIRTUAL';
+    detectionSource = 'localStorage';
+  } else if (lsType === 'real' || (lsBroker && lsBroker !== 'virtual' && lsBroker !== 'null' && lsBroker !== 'undefined')) {
+    accountType = 'REAL';
+    detectionSource = 'localStorage';
+  } else if (/virtual\s*area/i.test(vBtn) || /virtual\s*(balance|equity)/i.test(header)) {
+    accountType = 'VIRTUAL';
+    detectionSource = 'dom_virtual_badge';
+  } else if (/switch\s+to\s+real\s+account/i.test(switchTxt)) {
+    accountType = 'VIRTUAL';
+    detectionSource = 'modal_switch_label';
+  } else if (/switch\s+to\s+virtual\s+account/i.test(switchTxt)) {
+    accountType = 'REAL';
+    detectionSource = 'modal_switch_label';
+  } else if (urlsLower.some((u) => u.includes('/virtualtrading/'))) {
+    accountType = 'VIRTUAL';
+    detectionSource = 'api_url';
+  } else if (
+    urlsLower.some((u) => u.includes('api-sekuritas') || u.includes('/securities/') || u.includes('/trading/portfolio'))
+  ) {
+    accountType = 'REAL';
+    detectionSource = 'api_url';
+  }
+
+  let realAccountRegistered = null;
+  if (registrationCheck && typeof registrationCheck === 'object') {
+    const regData = registrationCheck.data && typeof registrationCheck.data === 'object'
+      ? registrationCheck.data
+      : registrationCheck;
+    const statusKyc = regData?.account?.status_kyc;
+    const regStatus = regData?.status;
+    if (statusKyc !== undefined && statusKyc !== null) {
+      realAccountRegistered = Number(statusKyc) > 0;
+    } else if (regStatus !== undefined && regStatus !== null) {
+      realAccountRegistered = Number(regStatus) >= 3;
+    }
+  }
+
+  const label =
+    accountType === 'VIRTUAL'
+      ? 'Virtual Account (Virtual Area)'
+      : accountType === 'REAL'
+        ? 'Real Account'
+        : 'Unknown Account';
+
+  return {
+    accountType,
+    isVirtual: accountType === 'VIRTUAL',
+    isReal: accountType === 'REAL',
+    label,
+    rawAccountType: localStorageAccountType || null,
+    rawBroker: localStorageBroker || null,
+    virtualAreaBadge: vBtn || null,
+    realAccountRegistered,
+    detectionSource,
+  };
+}
+
+/**
+ * Memastikan akun trading aktif sesuai dengan `expectedAccountType` apabila diisi.
+ *
+ * @param {{ currentAccountType: string, expectedAccountType: 'VIRTUAL'|'REAL'|null }} params
+ */
+export function checkAccountTypeGuard({ currentAccountType, expectedAccountType }) {
+  if (!expectedAccountType) return;
+  if (currentAccountType !== expectedAccountType) {
+    throw createHttpError(
+      `Status akun aktif saat ini adalah ${currentAccountType}, tidak sesuai dengan expectedAccountType=${expectedAccountType}. Tidak dilakukan perubahan akun otomatis.`,
+      409,
+      'ACCOUNT_TYPE_MISMATCH',
+      { currentAccountType, expectedAccountType }
+    );
+  }
+}
+
+/**
+ * Mem-parsing payload JSON API `/virtualtrading/portfolio` atau API portfolio real Stockbit.
+ *
+ * @param {any} payload
+ * @returns {Object|null}
+ */
+export function parsePortfolioApiPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const data = payload.data && typeof payload.data === 'object' ? payload.data : payload;
+  if (!Array.isArray(data.result) && data.trading_balance === undefined && data.equity === undefined) {
+    return null;
+  }
+
+  const rawList = Array.isArray(data.result) ? data.result : [];
+  const holdings = rawList
+    .filter((item) => item && item.symbol)
+    .map((item) => {
+      const symbol = String(item.symbol).toUpperCase().trim();
+      const balanceLot = Number(item.balance_lot ?? item.balanceLot ?? 0) || 0;
+      const availableLot = Number(item.available_lot ?? item.availableLot ?? balanceLot) || 0;
+      const sellOpenLot = Number(item.sell_open?.total ?? item.sell_open?.today ?? 0) || 0;
+      const averagePrice = Number(item.price?.average ?? item.average_price ?? 0) || 0;
+      const currentPrice = Number(item.price?.market ?? item.current_price ?? 0) || 0;
+      const invested = Number(item.total ?? item.invested ?? 0) || 0;
+      const marketValue = Number(item.unrealized?.market_value ?? item.market_value ?? currentPrice * balanceLot * 100) || 0;
+      const profitLoss = Number(item.unrealized?.profit_loss ?? item.profit_loss ?? 0) || 0;
+      const rawGain = item.unrealized?.gain ?? item.gain_pct ?? 0;
+      const profitLossPct = Number.isFinite(Number(rawGain)) ? Number((Number(rawGain) * 100).toFixed(2)) : 0;
+
+      return {
+        symbol,
+        name: item.name ? String(item.name).trim() : null,
+        balanceLot,
+        availableLot,
+        sellOpenLot,
+        averagePrice: Number(averagePrice.toFixed(2)),
+        currentPrice,
+        invested: Number(invested.toFixed(2)),
+        marketValue: Number(marketValue.toFixed(2)),
+        profitLoss: Number(profitLoss.toFixed(2)),
+        profitLossPct,
+      };
+    });
+
+  const tradingBalance = Number(data.trading_balance ?? data.cash_balance ?? 0) || 0;
+  const invested = Number(data.amount?.invested ?? 0) || 0;
+  const openAmount = Number(data.amount?.allocated ?? 0) || 0;
+  const creditLimit = Number(data.amount?.credit_limit ?? tradingBalance) || 0;
+  const equity = Number(data.equity ?? tradingBalance + invested) || 0;
+  const unrealizedProfitLoss = Number(data.profit_loss?.unrealized ?? 0) || 0;
+  const realizedProfitLoss = Number(data.profit_loss?.realized ?? 0) || 0;
+  const totalProfitLoss = Number(data.profit_loss?.total ?? unrealizedProfitLoss + realizedProfitLoss) || 0;
+  const gainPct = Number.isFinite(Number(data.gain)) ? Number((Number(data.gain) * 100).toFixed(2)) : 0;
+
+  return {
+    source: 'API',
+    tradingBalance,
+    invested,
+    openAmount,
+    creditLimit,
+    equity,
+    unrealizedProfitLoss,
+    realizedProfitLoss,
+    totalProfitLoss,
+    gainPct,
+    holdings,
+  };
+}
+
+/**
+ * Mem-parsing snapshot DOM halaman `/trade/portfolio` sebagai fallback jika API intercept kosong.
+ *
+ * @param {Object} domSnapshot
+ * @returns {Object}
+ */
+export function parsePortfolioDomSnapshot(domSnapshot = {}) {
+  const headers = domSnapshot.headers || {};
+  const rawRows = Array.isArray(domSnapshot.rows) ? domSnapshot.rows : [];
+
+  const holdings = rawRows
+    .map((r) => {
+      const symbol = String(r.symbol || '').toUpperCase().trim().replace(/[^A-Z0-9]/g, '');
+      if (!symbol) return null;
+      const balanceLot = Math.round(parseLocaleNumber(r.balanceLot) ?? 0);
+      const availableLot = Math.round(parseLocaleNumber(r.availableLot) ?? balanceLot);
+      const averagePrice = parseLocaleNumber(r.averagePrice) ?? 0;
+      const currentPrice = Math.round(parseLocaleNumber(r.currentPrice) ?? 0);
+      const invested = parseLocaleNumber(r.invested) ?? 0;
+      const marketValue = parseLocaleNumber(r.marketValue) ?? 0;
+      const profitLoss = parseLocaleNumber(r.profitLoss) ?? 0;
+      const profitLossPct = parseLocaleNumber(r.profitLossPct) ?? 0;
+
+      return {
+        symbol,
+        name: null,
+        balanceLot,
+        availableLot,
+        sellOpenLot: Math.max(0, balanceLot - availableLot),
+        averagePrice,
+        currentPrice,
+        invested,
+        marketValue,
+        profitLoss,
+        profitLossPct,
+      };
+    })
+    .filter(Boolean);
+
+  return {
+    source: 'DOM',
+    tradingBalance: parseLocaleNumber(headers.tradingBalance) ?? 0,
+    invested: parseLocaleNumber(headers.invested) ?? 0,
+    openAmount: parseLocaleNumber(headers.openAmount) ?? 0,
+    creditLimit: parseLocaleNumber(headers.tradingBalance) ?? 0,
+    equity: parseLocaleNumber(headers.equity) ?? 0,
+    unrealizedProfitLoss: parseLocaleNumber(headers.netProfitLoss) ?? 0,
+    realizedProfitLoss: 0,
+    totalProfitLoss: parseLocaleNumber(headers.netProfitLoss) ?? 0,
+    gainPct: 0,
+    holdings,
+  };
+}
+
+/**
+ * Mem-parsing payload JSON API `/virtualtrading/order` atau daftar order Stockbit.
+ *
+ * @param {any} payload
+ * @returns {Array<Object>|null}
+ */
+export function parseOrdersApiPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const list = Array.isArray(payload.data) ? payload.data : Array.isArray(payload) ? payload : null;
+  if (!list) return null;
+
+  return list.map((item) => ({
+    id: item.id !== undefined && item.id !== null ? String(item.id) : null,
+    marketOrderId: item.market_order_id !== undefined && item.market_order_id !== null ? String(item.market_order_id) : null,
+    action: String(item.action || item.side || '').toUpperCase().trim() || null,
+    symbol: String(item.symbol || '').toUpperCase().trim() || null,
+    status: String(item.status || '').toUpperCase().trim() || null,
+    price: Number(item.price ?? 0) || 0,
+    priceAverage: Number(item.price_average ?? item.price ?? 0) || 0,
+    lotOrdered: Number(item.total ?? item.lot ?? 0) || 0,
+    lotDone: Number(item.done ?? 0) || 0,
+    lotOpen: Number(item.open ?? 0) || 0,
+    amountInvested: Number(item.amount?.invested ?? 0) || 0,
+    amountMatched: Number(item.amount?.matched ?? 0) || 0,
+    fee: Number(item.amount?.fee ?? 0) || 0,
+    message: item.message ? String(item.message).trim() : '',
+    time: item.time || null,
+  }));
+}
+
+/**
+ * Memvalidasi aturan akun reguler Stockbit untuk aksi jual:
+ * saham wajib sudah dimiliki di portofolio dan jumlah lot tidak boleh melebihi `availableLot`.
+ *
+ * @param {{ symbol: string, lot: number, holdings: Array<Object> }} params
+ * @returns {Object} Holding milik pengguna untuk simbol tersebut
+ */
+export function validateSellEligibility({ symbol, lot, holdings }) {
+  const targetSymbol = normalizeStockSymbol(symbol);
+  const requestedLot = Number(lot);
+  const list = Array.isArray(holdings) ? holdings : [];
+
+  const owned = list.find((h) => String(h?.symbol || '').toUpperCase().trim() === targetSymbol);
+  if (!owned) {
+    throw createHttpError(
+      `Saham ${targetSymbol} tidak ditemukan pada portofolio akun aktif. Akun reguler hanya dapat menjual saham yang sudah dimiliki.`,
+      422,
+      'STOCK_NOT_OWNED',
+      { symbol: targetSymbol, ownedSymbols: list.map((h) => h.symbol) }
+    );
+  }
+
+  const availableLot = Number(owned.availableLot ?? owned.available_lot ?? 0);
+  const balanceLot = Number(owned.balanceLot ?? owned.balance_lot ?? availableLot);
+
+  if (availableLot <= 0) {
+    throw createHttpError(
+      `Saham ${targetSymbol} memiliki 0 lot tersedia (Balance Lot: ${balanceLot}, Available Lot: ${availableLot}). Kemungkinan seluruh lot sedang berada dalam antrean order jual terbuka.`,
+      422,
+      'NO_AVAILABLE_LOT',
+      { symbol: targetSymbol, balanceLot, availableLot }
+    );
+  }
+
+  if (requestedLot > availableLot) {
+    throw createHttpError(
+      `Jumlah jual (${requestedLot} lot) melebihi Available Lot yang dimiliki untuk ${targetSymbol} (${availableLot} lot).`,
+      422,
+      'INSUFFICIENT_LOT',
+      { symbol: targetSymbol, requestedLot, availableLot, balanceLot }
+    );
+  }
+
+  return owned;
+}
+
+async function gotoAndEnsureAuthenticated(page, url, waitUntil = 'domcontentloaded') {
+  await page.goto(url, { waitUntil, timeout: 30000 });
+  if (isAuthFlowUrl(page.url())) {
+    await ensurePageAuthenticated(page, url);
+  }
+}
+
+function attachTradeApiCollector(page) {
+  const apiUrls = [];
+  const postResponses = [];
+  let portfolioPayload = null;
+  let ordersPayload = null;
+  let registrationPayload = null;
+  let authError = null;
+
+  const onResponse = async (res) => {
+    try {
+      const url = typeof res.url === 'function' ? res.url() : '';
+      const method = typeof res.request === 'function' ? res.request().method() : 'GET';
+      const status = typeof res.status === 'function' ? res.status() : 200;
+
+      if (url.includes('stockbit.com')) {
+        apiUrls.push(url);
+      }
+
+      if ((status === 401 || status === 403) && url.includes('stockbit.com') && !url.includes('flipt')) {
+        const err = new Error(`Sesi Stockbit kedaluwarsa (HTTP ${status}) saat mengakses ${url}`);
+        err.isAuthError = true;
+        err.statusCode = 401;
+        authError = err;
+        return;
+      }
+
+      const headers = typeof res.headers === 'function' ? res.headers() : {};
+      const ct = String(headers['content-type'] || '');
+      if (!ct.includes('json') || typeof res.json !== 'function') return;
+
+      let json = null;
+      try {
+        json = await res.json();
+      } catch {
+        return;
+      }
+
+      if (url.includes('/virtualtrading/portfolio') || (url.includes('/portfolio') && url.includes('api.stockbit.com'))) {
+        if (json && (json.data?.result || json.data?.trading_balance !== undefined)) {
+          portfolioPayload = json;
+        }
+      }
+
+      if (url.includes('/virtualtrading/order') || (url.includes('/order') && method === 'GET' && url.includes('api.stockbit.com'))) {
+        if (method === 'GET' && Array.isArray(json?.data)) {
+          ordersPayload = json;
+        }
+      }
+
+      if (url.includes('/registration/check')) {
+        registrationPayload = json;
+      }
+
+      if (
+        method === 'POST' &&
+        url.includes('stockbit.com') &&
+        !url.includes('flipt.stockbit.com') &&
+        !url.includes('clevertap') &&
+        (url.includes('order') || url.includes('trade') || url.includes('buy') || url.includes('sell') || url.includes('virtualtrading'))
+      ) {
+        postResponses.push({
+          url,
+          method,
+          status,
+          body: json,
+          receivedAt: new Date().toISOString(),
+        });
+      }
+    } catch {
+      // Abaikan error sekunder saat membaca response jaringan
+    }
+  };
+
+  if (typeof page.on === 'function') {
+    page.on('response', onResponse);
+  }
+
+  return {
+    getApiUrls: () => apiUrls,
+    getPostResponses: () => postResponses,
+    getPortfolioPayload: () => portfolioPayload,
+    getOrdersPayload: () => ordersPayload,
+    getRegistrationPayload: () => registrationPayload,
+    getAuthError: () => authError,
+    detach: () => {
+      if (typeof page.off === 'function') {
+        page.off('response', onResponse);
+      } else if (typeof page.removeListener === 'function') {
+        page.removeListener('response', onResponse);
+      }
+    },
+  };
+}
+
+async function inspectAccountStatusOnPage(page, collector, { modalSwitchText = '' } = {}) {
+  const domSignals = await page.evaluate(() => {
+    const lsAccountType = localStorage.getItem('tradingAccountType') || '';
+    const lsBroker = localStorage.getItem('tradingBroker') || '';
+    const vBtn = document.querySelector('[data-cy="virtual-trading-btn"]');
+    const virtualBtnText = vBtn ? (vBtn.innerText || '').trim() : '';
+
+    const balanceEl = document.querySelector('[data-cy="porto-header-trading-balance-container"]');
+    const equityEl = document.querySelector('[data-cy="porto-header-total-equity-container"]');
+    const headerText = [balanceEl?.innerText || '', equityEl?.innerText || ''].join(' ').trim();
+
+    let modalSwitchFound = '';
+    const modal = document.querySelector('.ant-modal-content');
+    if (modal) {
+      const mTxt = modal.innerText || '';
+      const match = mTxt.match(/Switch\s+to\s+(?:Real|Virtual)\s+Account/i);
+      if (match) modalSwitchFound = match[0];
+    }
+
+    return {
+      lsAccountType,
+      lsBroker,
+      virtualBtnText,
+      headerText,
+      modalSwitchFound,
+    };
+  });
+
+  return detectTradingAccountStatusFromSignals({
+    localStorageAccountType: domSignals.lsAccountType,
+    localStorageBroker: domSignals.lsBroker,
+    virtualBtnText: domSignals.virtualBtnText,
+    headerText: domSignals.headerText,
+    apiUrls: collector ? collector.getApiUrls() : [],
+    modalSwitchText: modalSwitchText || domSignals.modalSwitchFound,
+    registrationCheck: collector ? collector.getRegistrationPayload() : null,
+  });
+}
+
+async function readPortfolioFromDom(page) {
+  const domSnapshot = await page.evaluate(() => {
+    const firstNumberText = (selector) => {
+      const el = document.querySelector(selector);
+      if (!el) return null;
+      const lines = (el.innerText || '')
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return lines[0] || null;
+    };
+
+    const headers = {
+      tradingBalance: firstNumberText('[data-cy="porto-header-trading-balance-container"]'),
+      invested: firstNumberText('[data-cy="porto-header-invested-container"]'),
+      openAmount: firstNumberText('[data-cy="porto-header-open-container"]'),
+      netProfitLoss: firstNumberText('[data-cy="porto-header-net-profit-loss-container"]'),
+      equity: firstNumberText('[data-cy="porto-header-total-equity-container"]'),
+    };
+
+    const rows = Array.from(document.querySelectorAll('tr[data-cy="porto-list-row-table"]')).map((tr) => {
+      const cells = Array.from(tr.querySelectorAll('td')).map((td) => (td.innerText || '').trim());
+      return {
+        symbol: cells[0] || '',
+        balanceLot: cells[1] || '0',
+        availableLot: cells[2] || '0',
+        averagePrice: cells[3] || '0',
+        currentPrice: cells[4] || '0',
+        invested: cells[5] || '0',
+        marketValue: cells[6] || '0',
+        profitLoss: cells[7] || '0',
+        profitLossPct: cells[8] || '0',
+      };
+    });
+
+    return { headers, rows };
+  });
+
+  return parsePortfolioDomSnapshot(domSnapshot);
+}
+
+async function readOrdersFromDom(page) {
+  return await page.evaluate(() => {
+    const container = document.querySelector('[data-cy="securities-order-table"]');
+    if (!container) return [];
+    const rows = Array.from(container.querySelectorAll('tbody tr'));
+    return rows
+      .filter((tr) => !tr.classList.contains('ant-table-measure-row'))
+      .map((tr) => {
+        const cells = Array.from(tr.querySelectorAll('td')).map((td) => (td.innerText || '').trim());
+        const itemText = (cells[0] || '').trim();
+        const parts = itemText.split(/\s+/);
+        const action = parts[0] ? parts[0].toUpperCase() : null;
+        const symbol = parts[1] ? parts[1].toUpperCase() : null;
+        return {
+          id: null,
+          marketOrderId: null,
+          action,
+          symbol,
+          status: (cells[1] || '').toUpperCase() || null,
+          price: Number(String(cells[2] || '').replace(/[^0-9]/g, '')) || 0,
+          priceAverage: Number(String(cells[2] || '').replace(/[^0-9]/g, '')) || 0,
+          lotOrdered: Number(String(cells[3] || '').replace(/[^0-9]/g, '')) || 0,
+          lotDone: Number(String(cells[4] || '').replace(/[^0-9]/g, '')) || 0,
+          lotOpen: 0,
+          amountInvested: Number(String(cells[5] || '').replace(/[^0-9]/g, '')) || 0,
+          amountMatched: Number(String(cells[6] || '').replace(/[^0-9]/g, '')) || 0,
+          fee: 0,
+          message: '',
+          time: null,
+        };
+      })
+      .filter((r) => r.symbol);
+  });
+}
+
+/**
+ * Mengubah status akun trading (VIRTUAL <-> REAL) HANYA jika diminta secara eksplisit.
+ */
+async function switchTradingAccountOnPage(page, collector, targetAccountType) {
+  const requested = normalizeAccountTypeInput(targetAccountType);
+  if (!requested) {
+    const current = await inspectAccountStatusOnPage(page, collector);
+    return { switched: false, accountStatus: current };
+  }
+
+  const before = await inspectAccountStatusOnPage(page, collector);
+  if (before.accountType === requested) {
+    return { switched: false, reason: 'ALREADY_ON_TARGET_ACCOUNT', accountStatus: before };
+  }
+
+  // Jika user meminta pindah ke REAL namun KYC belum terdaftar, hentikan dengan pesan jelas
+  if (requested === 'REAL' && before.realAccountRegistered === false) {
+    throw createHttpError(
+      'Tidak dapat berpindah ke Real Account karena akun Stockbit Sekuritas (RDN/KYC) belum aktif atau belum terdaftar.',
+      422,
+      'REAL_ACCOUNT_NOT_REGISTERED',
+      { accountStatus: before }
+    );
+  }
+
+  // Coba temukan tombol switch di dalam modal aktif terlebih dahulu, atau di header [data-cy="virtual-trading-btn"]
+  const clicked = await page.evaluate((target) => {
+    const targetRegex =
+      target === 'REAL' ? /switch\s+to\s+real\s+account/i : /switch\s+to\s+virtual\s+account/i;
+
+    const modal = document.querySelector('.ant-modal-content');
+    if (modal) {
+      const candidates = Array.from(modal.querySelectorAll('div, p, button, a, span'));
+      const switchEl = candidates.find((el) => targetRegex.test((el.innerText || '').trim()) && (el.innerText || '').trim().length < 40);
+      if (switchEl) {
+        switchEl.click();
+        return 'modal_switch';
+      }
+    }
+
+    const virtualBtn = document.querySelector('[data-cy="virtual-trading-btn"]');
+    if (virtualBtn) {
+      virtualBtn.click();
+      return 'virtual_btn';
+    }
+    return null;
+  }, requested);
+
+  if (!clicked) {
+    throw createHttpError(
+      `Kontrol UI untuk berpindah ke akun ${requested} tidak ditemukan pada halaman Stockbit saat ini.`,
+      422,
+      'ACCOUNT_SWITCH_CONTROL_NOT_FOUND',
+      { accountStatus: before }
+    );
+  }
+
+  await new Promise((r) => setTimeout(r, 1200));
+
+  // Jika klik [data-cy="virtual-trading-btn"] membuka popover/menu pilihan akun, klik opsi yang sesuai
+  if (clicked === 'virtual_btn') {
+    await page.evaluate((target) => {
+      const pattern = target === 'REAL' ? /real\s*(account|area|trading)?/i : /virtual\s*(account|area)?/i;
+      const popups = Array.from(document.querySelectorAll('.ant-popover, .ant-dropdown, .ant-modal-content, [role="menu"]'));
+      for (const pop of popups) {
+        const items = Array.from(pop.querySelectorAll('div, li, button, a, span'));
+        const match = items.find((el) => {
+          const txt = (el.innerText || '').trim();
+          return txt.length > 0 && txt.length < 40 && pattern.test(txt);
+        });
+        if (match) {
+          match.click();
+          return true;
+        }
+      }
+      return false;
+    }, requested);
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+
+  const after = await inspectAccountStatusOnPage(page, collector);
+  if (after.accountType !== requested) {
+    throw createHttpError(
+      `Permintaan pindah ke akun ${requested} tidak berhasil diterapkan (status tetap ${after.accountType}). Pastikan akun ${requested} sudah aktif/terverifikasi di Stockbit.`,
+      422,
+      'ACCOUNT_SWITCH_FAILED',
+      { before, after }
+    );
+  }
+
+  return { switched: true, before, accountStatus: after };
+}
+
+async function setAntInputNumberValue(page, inputHandle, targetValue) {
+  await inputHandle.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await inputHandle.click({ clickCount: 3 });
+  await page.keyboard.down('Control');
+  await page.keyboard.press('KeyA');
+  await page.keyboard.up('Control');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.type(String(targetValue), { delay: 20 });
+  await page.keyboard.press('Tab');
+  await new Promise((r) => setTimeout(r, 250));
+
+  const actualRaw = await inputHandle.evaluate((el) => el.value);
+  const actualNum = parseLocaleNumber(actualRaw);
+  if (actualNum !== Number(targetValue)) {
+    // Coba fallback input setter React native value setter jika keyboard masih menyisakan nilai lama
+    await inputHandle.evaluate((el, val) => {
+      const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      if (nativeInputValueSetter) {
+        nativeInputValueSetter.call(el, String(val));
+      } else {
+        el.value = String(val);
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new Event('blur', { bubbles: true }));
+    }, targetValue);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  const finalRaw = await inputHandle.evaluate((el) => el.value);
+  return {
+    rawValue: finalRaw,
+    numericValue: parseLocaleNumber(finalRaw),
+  };
+}
+
+async function locateTransactionModalInputs(page, side) {
+  const modal = await page.$('.ant-modal-content');
+  if (!modal) {
+    throw createHttpError('Modal transaksi Stockbit (.ant-modal-content) tidak terbuka.', 500, 'MODAL_NOT_OPEN');
+  }
+
+  const inputInfos = await modal.evaluate((root) => {
+    const inputs = Array.from(root.querySelectorAll('input.ant-input-number-input, input[role="spinbutton"]'));
+    return inputs.map((inp, idx) => {
+      let row = inp.parentElement;
+      let labelText = '';
+      for (let i = 0; i < 5 && row && row !== root; i++) {
+        const txt = (row.innerText || '').trim().replace(/\s+/g, ' ');
+        if (txt.length > 0 && txt.length < 120) {
+          labelText = txt;
+          if (/price|lot|order/i.test(txt)) break;
+        }
+        row = row.parentElement;
+      }
+      return {
+        idx,
+        labelText,
+        step: Number(inp.getAttribute('step') || 1) || 1,
+        ariaValueMax: inp.getAttribute('aria-valuemax') || null,
+        value: inp.value,
+      };
+    });
+  });
+
+  const handles = await modal.$$('input.ant-input-number-input, input[role="spinbutton"]');
+  if (handles.length < 2) {
+    throw createHttpError(
+      `Komponen input harga/lot pada modal ${side} tidak lengkap (ditemukan ${handles.length} input).`,
+      500,
+      'TRANSACTION_INPUTS_MISSING'
+    );
+  }
+
+  let priceIdx = inputInfos.findIndex((i) => /\bprice\b|harga/i.test(i.labelText) && !/lot/i.test(i.labelText));
+  let lotIdx = inputInfos.findIndex((i) => /\blot\b|order\s*lot/i.test(i.labelText) && !/\bprice\b/i.test(i.labelText));
+
+  // Di modal Sell, lot input biasanya berada di urutan pertama dan sering membawa aria-valuemax = availableLot
+  if (side === 'SELL' && lotIdx === -1) {
+    lotIdx = inputInfos.findIndex((i) => i.ariaValueMax !== null);
+  }
+
+  if (priceIdx === -1 && lotIdx === -1) {
+    if (side === 'BUY') {
+      priceIdx = 0;
+      lotIdx = 1;
+    } else {
+      lotIdx = 0;
+      priceIdx = 1;
+    }
+  } else if (priceIdx === -1) {
+    priceIdx = lotIdx === 0 ? 1 : 0;
+  } else if (lotIdx === -1) {
+    lotIdx = priceIdx === 0 ? 1 : 0;
+  }
+
+  return {
+    modal,
+    priceHandle: handles[priceIdx],
+    lotHandle: handles[lotIdx],
+    priceMeta: inputInfos[priceIdx],
+    lotMeta: inputInfos[lotIdx],
+  };
+}
+
+async function readModalSummary(page) {
+  return await page.evaluate(() => {
+    const modal = document.querySelector('.ant-modal-content');
+    if (!modal) return null;
+    const text = (modal.innerText || '').trim();
+    const placeBtn = Array.from(modal.querySelectorAll('button')).find((b) =>
+      /place\s*order/i.test((b.innerText || '').trim())
+    );
+    const amountMatch = text.match(/(?:Proceed\s*Amount|Amount)\s*\n+\s*([0-9.,]+)/i);
+    const balanceMatch = text.match(/Trading\s*Balance\s*\n+\s*([0-9.,]+)/i);
+    const availableLotMatch = text.match(/Available\s*Lot\s*\n+\s*([0-9.,]+)/i);
+    const pnlMatch = text.match(/Profit\/Loss\s*\n+\s*([^\n]+)/i);
+
+    return {
+      placeOrderEnabled: placeBtn ? !placeBtn.disabled : false,
+      placeOrderText: placeBtn ? (placeBtn.innerText || '').trim() : null,
+      amountText: amountMatch ? amountMatch[1] : null,
+      tradingBalanceText: balanceMatch ? balanceMatch[1] : null,
+      availableLotText: availableLotMatch ? availableLotMatch[1] : null,
+      profitLossText: pnlMatch ? pnlMatch[1].trim() : null,
+      rawTextPreview: text.slice(0, 600),
+    };
+  });
+}
+
+async function closeActiveModalIfAny(page) {
+  await page.evaluate(() => {
+    const closeBtn = document.querySelector('.ant-modal-close, .ant-modal-content button[aria-label="Close"]');
+    if (closeBtn) closeBtn.click();
+  });
+  await page.keyboard.press('Escape').catch(() => {});
+  await new Promise((r) => setTimeout(r, 250));
+}
+
+async function submitOrderAndCaptureResult(page, { side, symbol, collector, timeoutMs = 10000 }) {
+  const postCountBefore = collector.getPostResponses().length;
+
+  const clickedPlaceOrder = await page.evaluate(() => {
+    const modal = document.querySelector('.ant-modal-content');
+    if (!modal) return false;
+    const placeBtn = Array.from(modal.querySelectorAll('button')).find((b) =>
+      /place\s*order/i.test((b.innerText || '').trim())
+    );
+    if (!placeBtn || placeBtn.disabled) return false;
+    placeBtn.click();
+    return true;
+  });
+
+  if (!clickedPlaceOrder) {
+    throw createHttpError(
+      `Tombol Place Order untuk ${side} ${symbol} tidak aktif atau tidak dapat diklik.`,
+      422,
+      'PLACE_ORDER_DISABLED'
+    );
+  }
+
+  let confirmedSecondaryDialog = false;
+  const start = Date.now();
+  const toastSet = new Set();
+  let capturedPost = null;
+
+  while (Date.now() - start < timeoutMs) {
+    const authErr = collector.getAuthError();
+    if (authErr) throw authErr;
+
+    const posts = collector.getPostResponses();
+    if (posts.length > postCountBefore) {
+      capturedPost = posts[posts.length - 1];
+      // Tunggu sebentar untuk menangkap pesan toast/status setelah response API
+      await new Promise((r) => setTimeout(r, 500));
+    }
+
+    const uiState = await page.evaluate(() => {
+      const toasts = Array.from(
+        document.querySelectorAll('.ant-message-notice-content, .ant-notification-notice-message, .ant-notification-notice-description')
+      )
+        .map((el) => (el.innerText || '').trim())
+        .filter(Boolean);
+
+      const modals = Array.from(document.querySelectorAll('.ant-modal-content')).filter((m) => {
+        const s = getComputedStyle(m);
+        return s.display !== 'none' && s.visibility !== 'hidden';
+      });
+
+      const hasPinInput = modals.some((m) =>
+        Boolean(m.querySelector('input[type="password"], input[placeholder*="pin" i], input[name*="pin" i]')) ||
+        /masukkan\s*pin|enter\s*pin|trading\s*pin/i.test(m.innerText || '')
+      );
+
+      let confirmBtnText = null;
+      if (modals.length > 0) {
+        const topModal = modals[modals.length - 1];
+        const btns = Array.from(topModal.querySelectorAll('button')).filter((b) => !b.disabled);
+        const confirmCandidate = btns.find((b) => {
+          const t = (b.innerText || '').trim();
+          return /^(confirm|confirm\s*order|konfirmasi|yes|ya|ok|submit|buy|sell|beli|jual)$/i.test(t);
+        });
+        if (confirmCandidate) {
+          confirmBtnText = (confirmCandidate.innerText || '').trim();
+        }
+      }
+
+      const inlineErrors = modals
+        .flatMap((m) => Array.from(m.querySelectorAll('.ant-form-item-explain-error, [role="alert"]')))
+        .map((el) => (el.innerText || '').trim())
+        .filter(Boolean);
+
+      return {
+        toasts,
+        openModalCount: modals.length,
+        hasPinInput,
+        confirmBtnText,
+        inlineErrors,
+      };
+    });
+
+    for (const t of uiState.toasts) {
+      toastSet.add(t);
+    }
+
+    if (uiState.hasPinInput) {
+      await closeActiveModalIfAny(page);
+      throw createHttpError(
+        `Akun Real memerlukan input Trading PIN Stockbit untuk menyelesaikan order ${side} ${symbol}.`,
+        422,
+        'REQUIRES_TRADING_PIN'
+      );
+    }
+
+    if (uiState.confirmBtnText && !confirmedSecondaryDialog && !capturedPost) {
+      confirmedSecondaryDialog = true;
+      await page.evaluate((btnText) => {
+        const modals = Array.from(document.querySelectorAll('.ant-modal-content')).filter((m) => {
+          const s = getComputedStyle(m);
+          return s.display !== 'none' && s.visibility !== 'hidden';
+        });
+        const topModal = modals[modals.length - 1];
+        if (!topModal) return;
+        const btn = Array.from(topModal.querySelectorAll('button')).find(
+          (b) => !b.disabled && (b.innerText || '').trim() === btnText
+        );
+        if (btn) btn.click();
+      }, uiState.confirmBtnText);
+      await new Promise((r) => setTimeout(r, 350));
+      continue;
+    }
+
+    if (uiState.inlineErrors.length > 0 && !capturedPost) {
+      throw createHttpError(
+        `Order ${side} ${symbol} ditolak oleh form Stockbit: ${uiState.inlineErrors.join('; ')}`,
+        422,
+        'ORDER_FORM_ERROR',
+        { inlineErrors: uiState.inlineErrors }
+      );
+    }
+
+    if (capturedPost && (uiState.openModalCount === 0 || uiState.toasts.length > 0 || Date.now() - start > 2500)) {
+      break;
+    }
+
+    if (uiState.openModalCount === 0 && toastSet.size > 0) {
+      break;
+    }
+
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  const toastMessages = Array.from(toastSet);
+  const apiBody = capturedPost?.body || null;
+  const apiStatus = capturedPost?.status || null;
+  const apiData = apiBody?.data && typeof apiBody.data === 'object' ? apiBody.data : apiBody;
+
+  if (apiStatus && apiStatus >= 400) {
+    const errMsg = apiBody?.message || apiBody?.error || toastMessages.join('; ') || `HTTP ${apiStatus}`;
+    throw createHttpError(
+      `Order ${side} ${symbol} ditolak oleh Stockbit: ${errMsg}`,
+      422,
+      'STOCKBIT_ORDER_REJECTED',
+      { httpStatus: apiStatus, stockbitResponse: apiBody, toastMessages }
+    );
+  }
+
+  const stockbitOrderId =
+    apiData?.id ??
+    apiData?.order_id ??
+    apiData?.market_order_id ??
+    (Array.isArray(apiData?.order_ids) && apiData.order_ids.length > 0 ? apiData.order_ids[0] : null);
+  const orderStatus =
+    (apiData?.status ? String(apiData.status).toUpperCase().trim() : null) ||
+    (capturedPost ? 'SUBMITTED' : toastMessages.length > 0 ? 'SUBMITTED' : 'UNKNOWN');
+  const brokerMessage =
+    apiBody?.message || toastMessages.join('; ') || (capturedPost ? 'Order berhasil dikirim ke Stockbit' : 'Order diproses melalui UI Stockbit');
+
+  return {
+    submitted: Boolean(capturedPost || toastMessages.length > 0),
+    confirmedSecondaryDialog,
+    httpStatus: apiStatus,
+    stockbitOrderId: stockbitOrderId !== null ? String(stockbitOrderId) : null,
+    orderStatus,
+    brokerMessage,
+    toastMessages,
+    stockbitResponse: apiBody,
+  };
+}
+
+/**
+ * Mengambil status akun trading saat ini (VIRTUAL / REAL) dan ringkasan saldo tanpa mengubah jenis akun.
+ *
+ * @param {Object} [options={}]
+ * @param {boolean} [options.headless=true]
+ * @param {Object} [options._deps={}]
+ * @returns {Promise<Object>}
+ */
+export async function getTradingAccountStatus({ headless = true, _deps = {} } = {}) {
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    closeBrowserSessionFn = closeBrowserSession,
+    applyCookiesFn = applyCookies,
+  } = _deps;
+
+  return await withTradeLock(async () => {
+    let browser;
+    let page;
+    let isConnected = false;
+    let collector = null;
+
+    try {
+      ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
+      page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
+      if (!isConnected) {
+        await applyCookiesFn(page);
+      }
+
+      collector = attachTradeApiCollector(page);
+      await gotoAndEnsureAuthenticated(page, PORTFOLIO_URL);
+
+      await page
+        .waitForSelector('[data-cy="porto-header-trading-balance-container"], [data-cy="virtual-trading-btn"]', {
+          timeout: 15000,
+        })
+        .catch(() => {});
+      await new Promise((r) => setTimeout(r, 1500));
+
+      const authErr = collector.getAuthError();
+      if (authErr) throw authErr;
+
+      const accountStatus = await inspectAccountStatusOnPage(page, collector);
+      const apiPortfolio = parsePortfolioApiPayload(collector.getPortfolioPayload());
+      const portfolio = apiPortfolio || (await readPortfolioFromDom(page));
+
+      return {
+        ...accountStatus,
+        tradingBalance: portfolio.tradingBalance,
+        invested: portfolio.invested,
+        openAmount: portfolio.openAmount,
+        equity: portfolio.equity,
+        holdingCount: portfolio.holdings.length,
+        checkedAt: new Date().toISOString(),
+      };
+    } finally {
+      if (collector) collector.detach();
+      if (browser) {
+        await closeBrowserSessionFn(browser, isConnected, page ? [page] : []);
+      }
+    }
+  });
+}
+
+/**
+ * Mengubah jenis akun trading secara eksplisit (HANYA jika parameter accountType diisi).
+ *
+ * @param {Object} params
+ * @param {'VIRTUAL'|'REAL'} params.accountType
+ * @param {boolean} [params.headless=true]
+ * @param {Object} [params._deps={}]
+ * @returns {Promise<Object>}
+ */
+export async function switchTradingAccount({ accountType, headless = true, _deps = {} } = {}) {
+  const targetAccountType = normalizeAccountTypeInput(accountType);
+  if (!targetAccountType) {
+    throw createHttpError('Parameter accountType wajib diisi (VIRTUAL atau REAL).', 400, 'ACCOUNT_TYPE_REQUIRED');
+  }
+
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    closeBrowserSessionFn = closeBrowserSession,
+    applyCookiesFn = applyCookies,
+  } = _deps;
+
+  return await withTradeLock(async () => {
+    let browser;
+    let page;
+    let isConnected = false;
+    let collector = null;
+
+    try {
+      ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
+      page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
+      if (!isConnected) {
+        await applyCookiesFn(page);
+      }
+
+      collector = attachTradeApiCollector(page);
+      await gotoAndEnsureAuthenticated(page, PORTFOLIO_URL);
+      await page.waitForSelector('[data-cy="porto-header-trading-balance-container"]', { timeout: 15000 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 1500));
+
+      const authErr = collector.getAuthError();
+      if (authErr) throw authErr;
+
+      const switchResult = await switchTradingAccountOnPage(page, collector, targetAccountType);
+      return {
+        ...switchResult,
+        checkedAt: new Date().toISOString(),
+      };
+    } finally {
+      if (collector) collector.detach();
+      if (browser) {
+        await closeBrowserSessionFn(browser, isConnected, page ? [page] : []);
+      }
+    }
+  });
+}
+
+/**
+ * Membaca portofolio saham yang sedang dimiliki beserta status akun trading aktif.
+ *
+ * @param {Object} [options={}]
+ * @param {boolean} [options.headless=true]
+ * @param {boolean} [options.includeOrders=false]
+ * @param {Object} [options._deps={}]
+ * @returns {Promise<Object>}
+ */
+export async function getTradingPortfolio({ headless = true, includeOrders = false, _deps = {} } = {}) {
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    closeBrowserSessionFn = closeBrowserSession,
+    applyCookiesFn = applyCookies,
+  } = _deps;
+
+  return await withTradeLock(async () => {
+    let browser;
+    let page;
+    let isConnected = false;
+    let collector = null;
+
+    try {
+      ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
+      page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
+      if (!isConnected) {
+        await applyCookiesFn(page);
+      }
+
+      collector = attachTradeApiCollector(page);
+      await gotoAndEnsureAuthenticated(page, PORTFOLIO_URL);
+      await page
+        .waitForSelector('[data-cy="porto-header-trading-balance-container"], [data-cy="porto-list-row-table"]', {
+          timeout: 15000,
+        })
+        .catch(() => {});
+      await new Promise((r) => setTimeout(r, 1800));
+
+      const authErr = collector.getAuthError();
+      if (authErr) throw authErr;
+
+      const accountStatus = await inspectAccountStatusOnPage(page, collector);
+      const apiPortfolio = parsePortfolioApiPayload(collector.getPortfolioPayload());
+      const portfolio = apiPortfolio || (await readPortfolioFromDom(page));
+
+      let orders = undefined;
+      if (includeOrders) {
+        await gotoAndEnsureAuthenticated(page, ORDERS_URL);
+        await page.waitForSelector('[data-cy="securities-order-table"]', { timeout: 15000 }).catch(() => {});
+        await new Promise((r) => setTimeout(r, 1500));
+        orders = parseOrdersApiPayload(collector.getOrdersPayload()) || (await readOrdersFromDom(page));
+      }
+
+      return {
+        accountStatus,
+        portfolio,
+        ...(orders !== undefined ? { orders } : {}),
+        fetchedAt: new Date().toISOString(),
+      };
+    } finally {
+      if (collector) collector.detach();
+      if (browser) {
+        await closeBrowserSessionFn(browser, isConnected, page ? [page] : []);
+      }
+    }
+  });
+}
+
+/**
+ * Mengambil daftar order trading aktif/riwayat hari ini dari `https://stockbit.com/trade/order`.
+ *
+ * @param {Object} [options={}]
+ * @param {boolean} [options.headless=true]
+ * @param {Object} [options._deps={}]
+ * @returns {Promise<Object>}
+ */
+export async function getTradingOrders({ headless = true, _deps = {} } = {}) {
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    closeBrowserSessionFn = closeBrowserSession,
+    applyCookiesFn = applyCookies,
+  } = _deps;
+
+  return await withTradeLock(async () => {
+    let browser;
+    let page;
+    let isConnected = false;
+    let collector = null;
+
+    try {
+      ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
+      page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
+      if (!isConnected) {
+        await applyCookiesFn(page);
+      }
+
+      collector = attachTradeApiCollector(page);
+      await gotoAndEnsureAuthenticated(page, ORDERS_URL);
+      await page.waitForSelector('[data-cy="securities-order-table"]', { timeout: 15000 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 1800));
+
+      const authErr = collector.getAuthError();
+      if (authErr) throw authErr;
+
+      const accountStatus = await inspectAccountStatusOnPage(page, collector);
+      const orders = parseOrdersApiPayload(collector.getOrdersPayload()) || (await readOrdersFromDom(page));
+
+      return {
+        accountStatus,
+        orders,
+        count: orders.length,
+        fetchedAt: new Date().toISOString(),
+      };
+    } finally {
+      if (collector) collector.detach();
+      if (browser) {
+        await closeBrowserSessionFn(browser, isConnected, page ? [page] : []);
+      }
+    }
+  });
+}
+
+/**
+ * Membeli saham melalui `https://stockbit.com/symbol/{SYMBOL}`.
+ * Tidak pernah mengubah status akun secara implisit kecuali `switchAccountTo` diberikan.
+ *
+ * @param {Object} params
+ * @param {string} params.symbol
+ * @param {number} params.price
+ * @param {number} params.lot
+ * @param {boolean} [params.dryRun=false]
+ * @param {'VIRTUAL'|'REAL'|null} [params.switchAccountTo=null]
+ * @param {'VIRTUAL'|'REAL'|null} [params.expectedAccountType=null]
+ * @param {boolean} [params.allowNonStandardTick=false]
+ * @param {boolean} [params.headless=true]
+ * @param {boolean} [params.persistToDb=true]
+ * @param {Object} [params._deps={}]
+ * @returns {Promise<Object>}
+ */
+export async function executeBuyOrder({
+  symbol,
+  price,
+  lot,
+  dryRun = false,
+  switchAccountTo = null,
+  expectedAccountType = null,
+  allowNonStandardTick = false,
+  headless = true,
+  persistToDb = true,
+  _deps = {},
+} = {}) {
+  const validated = validateOrderParams({
+    symbol,
+    price,
+    lot,
+    side: 'BUY',
+    allowNonStandardTick,
+  });
+  const requestedSwitch = normalizeAccountTypeInput(switchAccountTo);
+  const expectedType = normalizeAccountTypeInput(expectedAccountType);
+
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    closeBrowserSessionFn = closeBrowserSession,
+    applyCookiesFn = applyCookies,
+    saveTradeOrderFn = saveTradeOrder,
+  } = _deps;
+
+  return await withTradeLock(async () => {
+    let browser;
+    let page;
+    let isConnected = false;
+    let collector = null;
+    const symbolUrl = `https://stockbit.com/symbol/${validated.symbol}`;
+
+    try {
+      ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
+      page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
+      if (!isConnected) {
+        await applyCookiesFn(page);
+      }
+
+      collector = attachTradeApiCollector(page);
+      await gotoAndEnsureAuthenticated(page, symbolUrl);
+
+      await page
+        .waitForSelector('[data-cy="company-buy-button"], main#main-container', { timeout: 20000 })
+        .catch(() => {});
+      await new Promise((r) => setTimeout(r, 1500));
+
+      const authErr = collector.getAuthError();
+      if (authErr) throw authErr;
+
+      let accountStatus = await inspectAccountStatusOnPage(page, collector);
+      let switchedAccount = false;
+
+      if (requestedSwitch) {
+        const switchRes = await switchTradingAccountOnPage(page, collector, requestedSwitch);
+        switchedAccount = switchRes.switched;
+        accountStatus = switchRes.accountStatus;
+      }
+
+      checkAccountTypeGuard({
+        currentAccountType: accountStatus.accountType,
+        expectedAccountType: expectedType,
+      });
+
+      // Buka komponen beli di /symbol/{SYMBOL} via [data-cy="company-buy-button"]
+      const buyBtn = await page.$('[data-cy="company-buy-button"]');
+      if (!buyBtn) {
+        throw createHttpError(
+          `Komponen tombol beli ([data-cy="company-buy-button"]) tidak ditemukan pada ${symbolUrl}.`,
+          422,
+          'BUY_COMPONENT_NOT_FOUND'
+        );
+      }
+
+      await buyBtn.click();
+      await page.waitForSelector('.ant-modal-content', { timeout: 10000 });
+      await new Promise((r) => setTimeout(r, 800));
+
+      // Re-inspect status akun dari konteks modal (untuk menangkap teks "Switch to Real/Virtual Account")
+      accountStatus = await inspectAccountStatusOnPage(page, collector);
+
+      const { priceHandle, lotHandle, priceMeta } = await locateTransactionModalInputs(page, 'BUY');
+      if (!allowNonStandardTick && priceMeta?.step > 1 && validated.price % priceMeta.step !== 0) {
+        await closeActiveModalIfAny(page);
+        throw createHttpError(
+          `Harga ${validated.price} tidak sesuai step tick Stockbit (${priceMeta.step}) untuk ${validated.symbol}.`,
+          400,
+          'INVALID_TICK_SIZE'
+        );
+      }
+
+      const appliedPrice = await setAntInputNumberValue(page, priceHandle, validated.price);
+      const appliedLot = await setAntInputNumberValue(page, lotHandle, validated.lot);
+      const modalSummary = await readModalSummary(page);
+
+      const estimatedAmount =
+        parseLocaleNumber(modalSummary?.amountText) ?? validated.estimatedGrossAmount;
+
+      if (dryRun) {
+        await closeActiveModalIfAny(page);
+        return {
+          success: true,
+          dryRun: true,
+          side: 'BUY',
+          symbol: validated.symbol,
+          targetUrl: symbolUrl,
+          accountStatus,
+          switchedAccount,
+          requestedOrder: {
+            price: validated.price,
+            lot: validated.lot,
+          },
+          appliedForm: {
+            price: appliedPrice.numericValue,
+            lot: appliedLot.numericValue,
+            amountText: modalSummary?.amountText || null,
+            estimatedAmount,
+            tradingBalanceText: modalSummary?.tradingBalanceText || null,
+            placeOrderEnabled: modalSummary?.placeOrderEnabled ?? false,
+          },
+          marketSession: getMarketSession(),
+          executedAt: new Date().toISOString(),
+        };
+      }
+
+      if (!modalSummary?.placeOrderEnabled) {
+        await closeActiveModalIfAny(page);
+        throw createHttpError(
+          `Tombol Place Order tidak aktif untuk BUY ${validated.symbol} (${validated.lot} lot @ ${validated.price}). Periksa saldo Trading Balance (${modalSummary?.tradingBalanceText ?? '-'}) atau batas ARA/ARB.`,
+          422,
+          'PLACE_ORDER_DISABLED',
+          { modalSummary }
+        );
+      }
+
+      const execution = await submitOrderAndCaptureResult(page, {
+        side: 'BUY',
+        symbol: validated.symbol,
+        collector,
+      });
+
+      let savedRecord = null;
+      if (persistToDb) {
+        savedRecord = await saveTradeOrderFn({
+          accountType: accountStatus.accountType,
+          side: 'BUY',
+          stockCode: validated.symbol,
+          price: validated.price,
+          lot: validated.lot,
+          estimatedAmount,
+          status: execution.orderStatus,
+          stockbitOrderId: execution.stockbitOrderId,
+          brokerMessage: execution.brokerMessage,
+          marketSession: getMarketSession(),
+          rawResponse: execution.stockbitResponse || { toastMessages: execution.toastMessages },
+        });
+      }
+
+      return {
+        success: true,
+        dryRun: false,
+        side: 'BUY',
+        symbol: validated.symbol,
+        targetUrl: symbolUrl,
+        accountStatus,
+        switchedAccount,
+        order: {
+          price: validated.price,
+          lot: validated.lot,
+          estimatedAmount,
+          status: execution.orderStatus,
+          stockbitOrderId: execution.stockbitOrderId,
+          brokerMessage: execution.brokerMessage,
+          confirmedSecondaryDialog: execution.confirmedSecondaryDialog,
+          toastMessages: execution.toastMessages,
+        },
+        dbRecord: savedRecord,
+        executedAt: new Date().toISOString(),
+      };
+    } finally {
+      if (collector) collector.detach();
+      if (browser) {
+        await closeBrowserSessionFn(browser, isConnected, page ? [page] : []);
+      }
+    }
+  });
+}
+
+/**
+ * Menjual saham yang sudah dimiliki melalui `https://stockbit.com/trade/portfolio`
+ * dengan mengklik tombol `x` (`[data-cy="porto-list-button-close"]`) pada baris emiten terkait.
+ * Tidak pernah mengubah status akun secara implisit kecuali `switchAccountTo` diberikan.
+ *
+ * @param {Object} params
+ * @param {string} params.symbol
+ * @param {number} params.price
+ * @param {number} params.lot
+ * @param {boolean} [params.dryRun=false]
+ * @param {'VIRTUAL'|'REAL'|null} [params.switchAccountTo=null]
+ * @param {'VIRTUAL'|'REAL'|null} [params.expectedAccountType=null]
+ * @param {boolean} [params.allowNonStandardTick=false]
+ * @param {boolean} [params.headless=true]
+ * @param {boolean} [params.persistToDb=true]
+ * @param {Object} [params._deps={}]
+ * @returns {Promise<Object>}
+ */
+export async function executeSellOrder({
+  symbol,
+  price,
+  lot,
+  dryRun = false,
+  switchAccountTo = null,
+  expectedAccountType = null,
+  allowNonStandardTick = false,
+  headless = true,
+  persistToDb = true,
+  _deps = {},
+} = {}) {
+  const validated = validateOrderParams({
+    symbol,
+    price,
+    lot,
+    side: 'SELL',
+    allowNonStandardTick,
+  });
+  const requestedSwitch = normalizeAccountTypeInput(switchAccountTo);
+  const expectedType = normalizeAccountTypeInput(expectedAccountType);
+
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    closeBrowserSessionFn = closeBrowserSession,
+    applyCookiesFn = applyCookies,
+    saveTradeOrderFn = saveTradeOrder,
+  } = _deps;
+
+  return await withTradeLock(async () => {
+    let browser;
+    let page;
+    let isConnected = false;
+    let collector = null;
+
+    try {
+      ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
+      page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
+      if (!isConnected) {
+        await applyCookiesFn(page);
+      }
+
+      collector = attachTradeApiCollector(page);
+      await gotoAndEnsureAuthenticated(page, PORTFOLIO_URL);
+      await page
+        .waitForSelector('[data-cy="porto-header-trading-balance-container"], [data-cy="porto-list-row-table"]', {
+          timeout: 20000,
+        })
+        .catch(() => {});
+      await new Promise((r) => setTimeout(r, 1800));
+
+      const authErr = collector.getAuthError();
+      if (authErr) throw authErr;
+
+      let accountStatus = await inspectAccountStatusOnPage(page, collector);
+      let switchedAccount = false;
+
+      if (requestedSwitch) {
+        const switchRes = await switchTradingAccountOnPage(page, collector, requestedSwitch);
+        switchedAccount = switchRes.switched;
+        accountStatus = switchRes.accountStatus;
+      }
+
+      checkAccountTypeGuard({
+        currentAccountType: accountStatus.accountType,
+        expectedAccountType: expectedType,
+      });
+
+      const apiPortfolio = parsePortfolioApiPayload(collector.getPortfolioPayload());
+      const portfolio = apiPortfolio || (await readPortfolioFromDom(page));
+      const holdingBefore = validateSellEligibility({
+        symbol: validated.symbol,
+        lot: validated.lot,
+        holdings: portfolio.holdings,
+      });
+
+      // Cari baris emiten di tabel portofolio lalu klik tombol X (porto-list-button-close)
+      const clickedCloseBtn = await page.evaluate((targetSym) => {
+        const rows = Array.from(document.querySelectorAll('tr[data-cy="porto-list-row-table"]'));
+        for (const row of rows) {
+          const firstCell = row.querySelector('td');
+          const rowSym = (firstCell?.innerText || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+          if (rowSym === targetSym) {
+            const closeBtn = row.querySelector('button[data-cy="porto-list-button-close"]');
+            if (closeBtn) {
+              closeBtn.scrollIntoView({ block: 'center' });
+              closeBtn.click();
+              return { foundRow: true, clicked: true };
+            }
+            return { foundRow: true, clicked: false };
+          }
+        }
+        return { foundRow: false, clicked: false };
+      }, validated.symbol);
+
+      if (!clickedCloseBtn.foundRow || !clickedCloseBtn.clicked) {
+        throw createHttpError(
+          `Tombol aksi jual (x) untuk emiten ${validated.symbol} tidak ditemukan pada tabel portofolio ${PORTFOLIO_URL}.`,
+          422,
+          'SELL_ROW_BUTTON_NOT_FOUND',
+          clickedCloseBtn
+        );
+      }
+
+      await page.waitForSelector('.ant-modal-content', { timeout: 10000 });
+      await new Promise((r) => setTimeout(r, 800));
+
+      const { priceHandle, lotHandle, priceMeta } = await locateTransactionModalInputs(page, 'SELL');
+      if (!allowNonStandardTick && priceMeta?.step > 1 && validated.price % priceMeta.step !== 0) {
+        await closeActiveModalIfAny(page);
+        throw createHttpError(
+          `Harga ${validated.price} tidak sesuai step tick Stockbit (${priceMeta.step}) untuk ${validated.symbol}.`,
+          400,
+          'INVALID_TICK_SIZE'
+        );
+      }
+
+      // Atur jumlah lot jual lalu harga jual
+      const appliedLot = await setAntInputNumberValue(page, lotHandle, validated.lot);
+      const appliedPrice = await setAntInputNumberValue(page, priceHandle, validated.price);
+      const modalSummary = await readModalSummary(page);
+
+      const estimatedAmount =
+        parseLocaleNumber(modalSummary?.amountText) ?? validated.estimatedGrossAmount;
+
+      if (dryRun) {
+        await closeActiveModalIfAny(page);
+        return {
+          success: true,
+          dryRun: true,
+          side: 'SELL',
+          symbol: validated.symbol,
+          targetUrl: PORTFOLIO_URL,
+          accountStatus,
+          switchedAccount,
+          holdingBefore,
+          requestedOrder: {
+            price: validated.price,
+            lot: validated.lot,
+          },
+          appliedForm: {
+            lot: appliedLot.numericValue,
+            price: appliedPrice.numericValue,
+            proceedAmountText: modalSummary?.amountText || null,
+            estimatedAmount,
+            availableLotText: modalSummary?.availableLotText || null,
+            profitLossText: modalSummary?.profitLossText || null,
+            placeOrderEnabled: modalSummary?.placeOrderEnabled ?? false,
+          },
+          marketSession: getMarketSession(),
+          executedAt: new Date().toISOString(),
+        };
+      }
+
+      if (!modalSummary?.placeOrderEnabled) {
+        await closeActiveModalIfAny(page);
+        throw createHttpError(
+          `Tombol Place Order tidak aktif untuk SELL ${validated.symbol} (${validated.lot} lot @ ${validated.price}).`,
+          422,
+          'PLACE_ORDER_DISABLED',
+          { modalSummary }
+        );
+      }
+
+      const execution = await submitOrderAndCaptureResult(page, {
+        side: 'SELL',
+        symbol: validated.symbol,
+        collector,
+      });
+
+      let savedRecord = null;
+      if (persistToDb) {
+        savedRecord = await saveTradeOrderFn({
+          accountType: accountStatus.accountType,
+          side: 'SELL',
+          stockCode: validated.symbol,
+          price: validated.price,
+          lot: validated.lot,
+          estimatedAmount,
+          status: execution.orderStatus,
+          stockbitOrderId: execution.stockbitOrderId,
+          brokerMessage: execution.brokerMessage,
+          marketSession: getMarketSession(),
+          rawResponse: execution.stockbitResponse || { toastMessages: execution.toastMessages },
+        });
+      }
+
+      return {
+        success: true,
+        dryRun: false,
+        side: 'SELL',
+        symbol: validated.symbol,
+        targetUrl: PORTFOLIO_URL,
+        accountStatus,
+        switchedAccount,
+        holdingBefore,
+        order: {
+          price: validated.price,
+          lot: validated.lot,
+          estimatedAmount,
+          status: execution.orderStatus,
+          stockbitOrderId: execution.stockbitOrderId,
+          brokerMessage: execution.brokerMessage,
+          confirmedSecondaryDialog: execution.confirmedSecondaryDialog,
+          toastMessages: execution.toastMessages,
+        },
+        dbRecord: savedRecord,
+        executedAt: new Date().toISOString(),
+      };
+    } finally {
+      if (collector) collector.detach();
+      if (browser) {
+        await closeBrowserSessionFn(browser, isConnected, page ? [page] : []);
+      }
+    }
+  });
+}

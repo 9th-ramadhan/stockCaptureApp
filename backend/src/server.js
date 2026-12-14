@@ -3,6 +3,7 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import { testDatabaseConnection } from './config/db.js';
 import stockRoutes from './routes/stockRoutes.js';
+import tradeRoutes from './routes/tradeRoutes.js';
 import healthRoutes from './routes/healthRoutes.js';
 import { errorHandler, notFoundHandler } from './middlewares/errorHandler.js';
 
@@ -33,6 +34,7 @@ app.use(express.json());
 // Routes Utama API
 app.use('/api', healthRoutes);
 app.use('/api', stockRoutes);
+app.use('/api', tradeRoutes);
 
 // Error Handling & 404 Handler Terpusat (Mirip Exception Handler Laravel)
 app.use(notFoundHandler);

@@ -1,0 +1,96 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import app from '../../src/server.js';
+import pool from '../../src/config/db.js';
+
+describe('TradeApiTest (Feature)', () => {
+  let server;
+  let baseUrl;
+
+  before((t, done) => {
+    server = app.listen(0, () => {
+      const port = server.address().port;
+      baseUrl = `http://127.0.0.1:${port}`;
+      done();
+    });
+  });
+
+  after(async () => {
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    await pool.end().catch(() => {});
+  });
+
+  it('POST /api/trade/buy harus menolak simbol invalid, harga/lot invalid, fraksi harga salah, atau switchAccountTo invalid dengan HTTP 400', async () => {
+    const badSymbol = await fetch(`${baseUrl}/api/trade/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'AB', price: 5800, lot: 1 }),
+    });
+    assert.strictEqual(badSymbol.status, 400);
+    const badSymbolJson = await badSymbol.json();
+    assert.strictEqual(badSymbolJson.requiresLogin, false);
+
+    const badTick = await fetch(`${baseUrl}/api/trade/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'BBCA', price: 5810, lot: 1 }),
+    });
+    assert.strictEqual(badTick.status, 400);
+
+    const badLot = await fetch(`${baseUrl}/api/trade/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'BBCA', price: 5800, lot: 0 }),
+    });
+    assert.strictEqual(badLot.status, 400);
+
+    const badAccount = await fetch(`${baseUrl}/api/trade/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'BBCA', price: 5800, lot: 1, switchAccountTo: 'INVALID' }),
+    });
+    assert.strictEqual(badAccount.status, 400);
+  });
+
+  it('POST /api/trade/sell harus menolak input invalid dengan HTTP 400', async () => {
+    const res = await fetch(`${baseUrl}/api/trade/sell`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'AXIO', price: -10, lot: 1 }),
+    });
+    assert.strictEqual(res.status, 400);
+    const json = await res.json();
+    assert.strictEqual(json.status, 'error');
+    assert.strictEqual(json.requiresLogin, false);
+  });
+
+  it('POST /api/trade/account/switch harus menolak jika accountType kosong atau invalid dengan HTTP 400', async () => {
+    const emptyRes = await fetch(`${baseUrl}/api/trade/account/switch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.strictEqual(emptyRes.status, 400);
+
+    const badRes = await fetch(`${baseUrl}/api/trade/account/switch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountType: 'OTHER' }),
+    });
+    assert.strictEqual(badRes.status, 400);
+  });
+
+  it('GET /api/trade/history harus mengembalikan 200 dengan array data dan menolak filter side invalid dengan 400', async () => {
+    const badRes = await fetch(`${baseUrl}/api/trade/history?side=HOLD`);
+    assert.strictEqual(badRes.status, 400);
+
+    const okRes = await fetch(`${baseUrl}/api/trade/history?limit=10`);
+    assert.strictEqual(okRes.status, 200);
+    const okJson = await okRes.json();
+    assert.strictEqual(okJson.status, 'success');
+    assert.ok(Array.isArray(okJson.data));
+    assert.strictEqual(typeof okJson.count, 'number');
+  });
+});
