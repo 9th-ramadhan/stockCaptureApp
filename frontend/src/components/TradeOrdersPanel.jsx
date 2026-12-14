@@ -22,10 +22,25 @@ function isOrderAmendable(status) {
 
 function getStatusBadgeClass(status) {
   const s = String(status || '').trim().toUpperCase();
-  if (s === 'MATCHED' || s === 'DONE' || s === 'ALL MATCHED') return 'badge-up';
+  if (s === 'MATCH' || s === 'MATCHED' || s === 'DONE' || s === 'ALL MATCHED') return 'badge-up';
   if (s === 'OPEN' || s === 'PENDING' || s.startsWith('PARTIAL')) return 'badge-warn';
   if (s === 'REJECTED' || s === 'CANCELLED' || s === 'CANCELED') return 'badge-down';
   return 'badge-muted';
+}
+
+function formatOrderTime(time) {
+  if (!time) return '-';
+  if (typeof time === 'string') return formatDateTime(time);
+  if (typeof time === 'object') {
+    const raw = time.match || time.open || time.created;
+    return raw ? formatDateTime(raw) : '-';
+  }
+  return '-';
+}
+
+function formatSafeText(value) {
+  if (!value) return '';
+  return typeof value === 'string' ? value : JSON.stringify(value);
 }
 
 export default function TradeOrdersPanel({
@@ -338,12 +353,19 @@ export default function TradeOrdersPanel({
                       {formatInt(o.lotOrdered)} / {formatInt(o.lotDone)} / {formatInt(o.lotOpen)}
                     </td>
                     <td className="num mono">
-                      <div>Rp {formatInt(o.amountMatched || o.amountInvested)}</div>
+                      <div>
+                        Rp{' '}
+                        {formatInt(
+                          Number(o.amountMatched) > 0 ? o.amountMatched : o.amountInvested,
+                        )}
+                      </div>
                       {o.fee != null && <div className="muted">Fee {formatInt(o.fee)}</div>}
                     </td>
                     <td>
-                      <div className="mono muted">{o.time || '-'}</div>
-                      {o.message && <div className="trade-msg-cell">{o.message}</div>}
+                      <div className="mono muted">{formatOrderTime(o.time)}</div>
+                      {o.message && (
+                        <div className="trade-msg-cell">{formatSafeText(o.message)}</div>
+                      )}
                     </td>
                     <td>
                       {canModify ? (

@@ -3,7 +3,8 @@ import { AlertTriangle, KeyRound, X } from 'lucide-react';
 export default function ErrorBanner({ error, onDismiss }) {
   if (!error) return null;
 
-  const isAuth = Boolean(error.isAuthError);
+  const isAuth = typeof error === 'object' && Boolean(error.isAuthError);
+  const message = typeof error === 'string' ? error : error.message;
 
   return (
     <div className={`alert-banner ${isAuth ? 'alert-auth' : 'alert-error'}`} role="alert">
@@ -14,7 +15,7 @@ export default function ErrorBanner({ error, onDismiss }) {
         <div className="alert-title">
           {isAuth ? 'Sesi Stockbit Kedaluwarsa (401)' : 'Terjadi Kesalahan'}
         </div>
-        <div className="alert-message">{error.message}</div>
+        <div className="alert-message">{message}</div>
       </div>
       {onDismiss && (
         <button

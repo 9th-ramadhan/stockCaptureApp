@@ -33,7 +33,7 @@ function getAccountBadgeClass(accountType) {
 
 function getHistoryStatusClass(status) {
   const s = String(status || '').trim().toUpperCase();
-  if (s === 'MATCHED' || s === 'DONE' || s === 'ALL MATCHED') return 'badge-up';
+  if (s === 'MATCH' || s === 'MATCHED' || s === 'DONE' || s === 'ALL MATCHED') return 'badge-up';
   if (s === 'OPEN' || s === 'PENDING' || s.startsWith('PARTIAL') || s === 'SUBMITTED') {
     return 'badge-warn';
   }
@@ -45,6 +45,7 @@ export default function TradingTab() {
   const [accountStatus, setAccountStatus] = useState(null);
   const [portfolio, setPortfolio] = useState(null);
   const [orders, setOrders] = useState([]);
+  const [lastFetchedAt, setLastFetchedAt] = useState(null);
   const [loadingLive, setLoadingLive] = useState(true);
   const [liveError, setLiveError] = useState(null);
 
@@ -70,6 +71,7 @@ export default function TradingTab() {
       const data = await getTradePortfolio({ includeOrders: true });
       setAccountStatus(data?.accountStatus || null);
       setPortfolio(data?.portfolio || null);
+      setLastFetchedAt(data?.fetchedAt || data?.accountStatus?.checkedAt || null);
       if (Array.isArray(data?.orders)) {
         setOrders(data.orders);
       }
@@ -111,6 +113,7 @@ export default function TradingTab() {
         if (!active) return;
         setAccountStatus(data?.accountStatus || null);
         setPortfolio(data?.portfolio || null);
+        setLastFetchedAt(data?.fetchedAt || data?.accountStatus?.checkedAt || null);
         if (Array.isArray(data?.orders)) {
           setOrders(data.orders);
         }
@@ -146,6 +149,7 @@ export default function TradingTab() {
     try {
       const data = await getTradeOrders({ sync: false });
       if (data?.accountStatus) setAccountStatus(data.accountStatus);
+      if (data?.fetchedAt) setLastFetchedAt(data.fetchedAt);
       setOrders(data?.orders || []);
     } catch (err) {
       setLiveError(extractApiError(err));
@@ -322,7 +326,9 @@ export default function TradingTab() {
               </span>
             </div>
             <span className="trade-metric-sub muted">
-              {accountStatus?.checkedAt ? `Dicek: ${formatDateTime(accountStatus.checkedAt)}` : '-'}
+              {accountStatus?.checkedAt || lastFetchedAt
+                ? `Dicek: ${formatDateTime(accountStatus?.checkedAt || lastFetchedAt)}`
+                : '-'}
             </span>
           </div>
 
@@ -503,6 +509,7 @@ export default function TradingTab() {
             >
               <option value="">Semua Status</option>
               <option value="OPEN">OPEN</option>
+              <option value="MATCH">MATCH</option>
               <option value="MATCHED">MATCHED</option>
               <option value="PARTIAL">PARTIAL</option>
               <option value="CANCELLED">CANCELLED</option>
@@ -574,7 +581,7 @@ export default function TradingTab() {
                     </td>
                     <td className="num mono">
                       <div>Rp {formatInt(row.price)}</div>
-                      {row.price_average > 0 && (
+                      {Number(row.price_average) > 0 && (
                         <div className="muted">Avg {formatInt(row.price_average)}</div>
                       )}
                     </td>
@@ -583,7 +590,14 @@ export default function TradingTab() {
                       {formatInt(row.lot_open ?? 0)}
                     </td>
                     <td className="num mono">
-                      <div>Rp {formatInt(row.amount_matched || row.estimated_amount)}</div>
+                      <div>
+                        Rp{' '}
+                        {formatInt(
+                          Number(row.amount_matched) > 0
+                            ? row.amount_matched
+                            : row.estimated_amount,
+                        )}
+                      </div>
                       {row.fee != null && <div className="muted">Fee {formatInt(row.fee)}</div>}
                     </td>
                     <td>
