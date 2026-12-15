@@ -6,6 +6,7 @@ Backend service berbasis **Node.js**, **Express.js (ES Modules)**, **Puppeteer**
    - **Staging Flush & ETL Ringkasan Sesi:** Menyimpan sampling per `30 detik` ke tabel staging `stg_orderbook_entries`, lalu diagregasi ke `orderbook_session_summaries` + `TRUNCATE` staging secara aman melalui finalisasi ETL.
    - **Mekanisme Fallback Otomatis:** Apabila runner `stream:orderbook` dijalankan di luar jam operasional (malam hari atau akhir pekan), sistem otomatis mendeteksi status `isPastClosingTime()` dan beralih menjalankan **capture snapshot Orderbook terakhir** lalu menyimpannya ke database dengan status sesi `AFTER_HOURS`.
 2. **Capture Broker Summary Harian & Historis (Mode 1):** Ekstraksi batch rekapitulasi data broker transaksi harian maupun rentang tanggal (`startDate` & `endDate`, otomatis melewati akhir pekan/libur bursa) dengan deduplikasi otomatis per tanggal transaksi.
+3. **Trading Saham Stockbit (`Virtual` / `Real` Account):** Pengecekan status akun & switch eksplisit, pengambilan live quote (`/symbol/:symbol`), pembacaan portofolio & daftar order, eksekusi order **Buy / Sell** (`LIMIT`, `HAKA`, `HAKI`) dengan validasi ARA/ARB, saldo, & proteksi anti-rugi (**BEP + fee**), serta **Amend / Cancel** order dan sinkronisasi ke tabel MySQL `trade_orders`.
 
 ---
 
@@ -20,7 +21,7 @@ Backend service berbasis **Node.js**, **Express.js (ES Modules)**, **Puppeteer**
 - [Konfigurasi Environment (.env)](#-konfigurasi-environment-env)
 - [Konfigurasi Dinamis (src/config/captureConfig.js)](#-konfigurasi-dinamis-srcconfigcaptureconfigjs)
 - [Skema Database & Relasi](#-skema-database--relasi)
-- [Manajemen Sesi & Autentikasi Stockbit](#-manajemen-sesi--autentikasi-stockbit)
+- [Manajemen Sesi & Autentikasi Stockbit](#-manajemen-sesi--autentikasi-stockbit-chrome-web-interaktif)
 - [Dokumentasi REST API & SSE](#-dokumentasi-rest-api--sse)
 - [Jadwal Otomasi & Windows Task Scheduler](#-jadwal-otomasi--windows-task-scheduler)
 - [Strategi CDP WebSocket, SSE Push, Worker Pool & Throttling 30 Detik](#-strategi-cdp-websocket-sse-push-worker-pool--throttling-30-detik)
@@ -50,10 +51,12 @@ Backend service berbasis **Node.js**, **Express.js (ES Modules)**, **Puppeteer**
 4. **Hybrid Execution (Runner Otomatis):**
    - Baik `runOrderbookStream.js` maupun `runDailyBroksum.js` otomatis mendeteksi apakah server Express sedang aktif:
      - Jika Express aktif: memanggil API REST.
-     - Jika Express offline: menjalankan Puppeteer Chromium & database pool secara mandiri.
+     - Jika Express offline: terhubung ke Chrome interaktif & database pool secara mandiri.
 5. **Manajemen Jam Bursa & Graceful Shutdown:**
    - Runner streaming otomatis berhenti saat jam bursa berakhir (`> 17:15 WITA`) dan memfinalisasi staging.
-   - Menerima sinyal `SIGINT`/`SIGTERM` untuk menutup browser, melepaskan timer, dan menyimpan sisa buffer secara bersih.
+   - Menerima sinyal `SIGINT`/`SIGTERM` untuk memutus koneksi browser, melepaskan timer, dan menyimpan sisa buffer secara bersih.
+6. **Trading Saham & Sinkronisasi Order (`stockbitTradeService.js`):**
+   - Mendukung akun `VIRTUAL` dan `REAL` dengan guard `expectedAccountType`, validasi fraksi harga BEI, batas `ARA`/`ARB`, kecukupan saldo beli (+ fee), proteksi jual anti-rugi (`preventLoss`), mode harga `LIMIT`/`HAKA`/`HAKI`, simulasi `dryRun`, serta sinkronisasi idempoten status order ke `trade_orders`.
 
 ---
 
@@ -201,7 +204,10 @@ npm run db:migrate
 npm run db:backup        # Simpan SQL dump ke database/backups/
 npm run db:fresh         # Otomatis backup SQL dump dulu, lalu DROP & migrate ulang
 
-# 5. Jalankan server pengembangan
+# 5. Buka Chrome web interaktif & login Stockbit (biarkan Chrome tetap terbuka)
+npm run login
+
+# 6. Jalankan server pengembangan
 npm run dev
 ```
 
@@ -408,6 +414,35 @@ CREATE TABLE orderbook_session_summaries (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     UNIQUE KEY uq_ob_summary (stock_code, trade_date, market_session),
     INDEX idx_ob_summary_date (trade_date, stock_code)
+);
+```
+
+### 6. `trade_orders` (Riwayat & Sinkronisasi Order Trading)
+Dibuat oleh `04_trade_orders.sql` dan diperluas oleh `05_trade_order_sync.sql` untuk mencatat setiap order Beli/Jual serta hasil sinkronisasi status dari `https://stockbit.com/trade/order`.
+```sql
+CREATE TABLE trade_orders (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    account_type ENUM('VIRTUAL', 'REAL', 'UNKNOWN') NOT NULL DEFAULT 'UNKNOWN',
+    side ENUM('BUY', 'SELL') NOT NULL,
+    stock_code VARCHAR(10) NOT NULL,
+    price INT UNSIGNED NOT NULL,
+    price_average DECIMAL(12, 3) DEFAULT NULL,
+    lot INT UNSIGNED NOT NULL,
+    lot_done INT UNSIGNED NOT NULL DEFAULT 0,
+    lot_open INT UNSIGNED NOT NULL DEFAULT 0,
+    estimated_amount DECIMAL(18, 2) DEFAULT NULL,
+    amount_matched DECIMAL(18, 2) NOT NULL DEFAULT 0.00,
+    fee DECIMAL(18, 2) NOT NULL DEFAULT 0.00,
+    status VARCHAR(32) NOT NULL DEFAULT 'SUBMITTED',
+    stockbit_order_id VARCHAR(64) DEFAULT NULL,
+    broker_message VARCHAR(500) DEFAULT NULL,
+    market_session ENUM('SESSION_1', 'SESSION_2', 'POST_CLOSING', 'AFTER_HOURS') NOT NULL DEFAULT 'AFTER_HOURS',
+    raw_response JSON DEFAULT NULL,
+    executed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    synced_at DATETIME DEFAULT NULL,
+    INDEX idx_trade_stock_time (stock_code, executed_at),
+    INDEX idx_trade_account_time (account_type, executed_at),
+    INDEX idx_trade_stockbit_order_id (stockbit_order_id)
 );
 ```
 
@@ -698,12 +733,17 @@ Scraping khusus data Broker Summary harian **atau historis** (`startDate` & `end
   }
   ```
 
+#### `POST /capture/watchlist` & `POST /capture/symbol/:symbol` *(Capture Gabungan Legacy)*
+Endpoint kompatibilitas lama yang mengambil **Orderbook + Broker Summary** sekaligus dalam satu alur:
+- **`POST /capture/watchlist`:** Menjalankan scraping gabungan untuk seluruh/sebagian emiten watchlist (`{ "symbols": ["BBCA"], "limit": 10, "headless": true }`).
+- **`POST /capture/symbol/:symbol`:** Menjalankan scraping gabungan untuk 1 emiten tertentu dan menyimpannya ke MySQL.
+
 - **Penggunaan CLI Historis (`runDailyBroksum.js`):**
   ```powershell
   node src/scripts/runDailyBroksum.js --start=2026-11-24 --end=2026-11-28 --symbols=BBCA,BBRI
   ```
 
-#### `POST /capture/orderbook` (Snapshot / Fallback)
+#### `POST /capture/orderbook` *(atau alias `POST /stream/orderbook/snapshot`)* (Snapshot / Fallback)
 Scraping snapshot Orderbook terakhir secara paralel (maksimal 4 tab aktif bersamaan) untuk seluruh/sebagian emiten (digunakan saat runner streaming dipaksa berjalan di luar jam bursa atau on-demand).
 - **Request Body (Opsional):**
   ```json
@@ -751,6 +791,11 @@ Scraping snapshot Orderbook terakhir secara paralel (maksimal 4 tab aktif bersam
     }
   }
   ```
+
+#### `POST /capture/watchlist` & `POST /capture/symbol/:symbol` *(Capture Gabungan Legacy)*
+Endpoint kompatibilitas lama yang mengambil **Orderbook + Broker Summary** sekaligus dalam satu alur:
+- **`POST /capture/watchlist`:** Menjalankan scraping gabungan untuk seluruh/sebagian emiten watchlist (`{ "symbols": ["BBCA"], "limit": 10, "headless": true }`).
+- **`POST /capture/symbol/:symbol`:** Menjalankan scraping gabungan untuk 1 emiten tertentu dan menyimpannya ke MySQL.
 
 ---
 
@@ -872,8 +917,8 @@ cd backend
 npm test
 ```
 
-- Mencakup unit test dan feature test di `tests/Unit/` dan `tests/Feature/`, termasuk pengujian konfigurasi dinamis (`CaptureConfigTest.test.js`), parser angka/tanggal, jadwal bursa BEI, auth & Chrome interaktif guard (`AuthSessionTest.test.js`, `BrowserServiceTest.test.js`), worker pool paralel, validasi staging/broksum, trading service, `EventEmitter` + micro-throttle (`OrderbookLiveEventsTest.test.js`), serta streaming SSE & cleanup listener (`OrderbookLiveSseApiTest.test.js`).
-- Unit test dan sebagian besar feature test berjalan mandiri dengan dependency injection / mock, sedangkan 3 test integrasi MySQL di `StagingAndBroksumApiTest.test.js` dan `OrderbookStagingModelTest.test.js` memerlukan layanan MySQL aktif pada host/port yang terkonfigurasi di `.env`.
+- Mencakup **149 test** (45 suite di `tests/Unit/` dan `tests/Feature/`), termasuk pengujian konfigurasi dinamis (`CaptureConfigTest.test.js`), parser angka/tanggal, jadwal bursa BEI, auth & Chrome interaktif guard (`AuthSessionTest.test.js`, `BrowserServiceTest.test.js`), worker pool paralel, validasi staging/broksum, trading & sinkronisasi order (`StockbitTradeServiceTest.test.js`, `TradeOrderSyncTest.test.js`, `TradeApiTest.test.js`), `EventEmitter` + micro-throttle (`OrderbookLiveEventsTest.test.js`), serta streaming SSE & cleanup listener (`OrderbookLiveSseApiTest.test.js`).
+- Unit test dan sebagian besar feature test berjalan mandiri dengan dependency injection / mock, sedangkan test integrasi MySQL di `StagingAndBroksumApiTest.test.js`, `OrderbookStagingModelTest.test.js`, dan sebagian `TradeApiTest.test.js` (`GET /api/trade/history`) memerlukan layanan MySQL aktif pada host/port yang terkonfigurasi di `.env`.
 
 ---
 

@@ -1,6 +1,6 @@
 # 📊 StockCapture Frontend Monitor
 
-Antarmuka web **sederhana, ringan, padat informasi, dan minim latensi** berbasis **React 19 + Vite 8** untuk memantau Orderbook real-time, memicu & meninjau Broker Summary, serta melihat ringkasan sesi dan riwayat snapshot Orderbook dari backend `stockCaptureApp`.
+Antarmuka web **sederhana, ringan, padat informasi, dan minim latensi** berbasis **React 19 + Vite 8** untuk memantau Orderbook real-time, memicu & meninjau Broker Summary, melihat ringkasan sesi serta riwayat snapshot Orderbook, dan mengeksekusi trading saham Stockbit dari backend `stockCaptureApp`.
 
 ---
 
@@ -33,19 +33,23 @@ frontend/
 ├── vite.config.js                # Konfigurasi Vite
 └── src/
     ├── components/
-    │   ├── BrokerSummaryTab.jsx  # Tab 2: Trigger & detail Broker Summary
-    │   ├── ErrorBanner.jsx       # Banner error terpusat + deteksi HTTP 401 sesi Chrome interaktif
-    │   ├── LiveOrderbookTab.jsx  # Tab 1: Kontrol stream, status bar & grid 10-level
-    │   ├── OrderbookCard.jsx     # Kartu Orderbook 10 level (React.memo + flash singkat)
-    │   └── OrderbookHistoryTab.jsx # Tab 3: Ringkasan ETL sesi & riwayat snapshot
+    │   ├── BrokerSummaryTab.jsx    # Tab 2: Trigger & detail Broker Summary
+    │   ├── ErrorBanner.jsx         # Banner error terpusat + deteksi HTTP 401 sesi Chrome interaktif
+    │   ├── LiveOrderbookTab.jsx    # Tab 1: Kontrol stream, status bar & grid 10-level
+    │   ├── OrderbookCard.jsx       # Kartu Orderbook 10 level (React.memo + flash singkat)
+    │   ├── OrderbookHistoryTab.jsx # Tab 3: Ringkasan ETL sesi & riwayat snapshot
+    │   ├── TradeOrderForm.jsx      # Form Buy/Sell (quote live, fraksi BEI, HAKA/HAKI, BEP, Dry Run)
+    │   ├── TradeOrdersPanel.jsx    # Daftar order aktif Stockbit, Sync ke DB, Amend & Cancel
+    │   └── TradingTab.jsx          # Tab 4: Status akun, portofolio, order, & riwayat lokal DB
     ├── hooks/
-    │   └── useOrderbookStream.js # Custom hook EventSource SSE + auto-reconnect + flash state
+    │   └── useOrderbookStream.js   # Custom hook EventSource SSE + auto-reconnect + flash state
     ├── services/
-    │   └── api.js                # Klien Axios terpusat untuk seluruh endpoint backend
+    │   └── api.js                  # Klien Axios terpusat untuk seluruh endpoint backend
     ├── utils/
-    │   └── formatters.js         # Formatter id-ID, HH:mm:ss.SSS, YYYY-MM-DD & parser error
-    ├── App.css                   # Styling layout, tabel padat, badge status & responsivitas
-    ├── App.jsx                   # Navigasi 3 tab utama & state SSE global
+    │   ├── formatters.js           # Formatter id-ID, HH:mm:ss.SSS, YYYY-MM-DD & parser error
+    │   └── tradePriceHelpers.js    # Kalkulator fraksi tick BEI, step harga & estimasi BEP jual
+    ├── App.css                     # Styling layout, tabel padat, badge status & responsivitas
+    ├── App.jsx                     # Navigasi 4 tab utama & state SSE global
     ├── index.css                 # Reset dasar, variabel warna & tipografi tabular-nums
     └── main.jsx                  # Entry point React
 ```
@@ -74,7 +78,7 @@ VITE_API_BASE_URL=http://localhost:5000/api
 
 ---
 
-## 🖥️ Fitur 3 Tab Utama
+## 🖥️ Fitur 4 Tab Utama
 
 ### 1. Tab "Live Orderbook" (Real-Time)
 - **Panel Kontrol:**
@@ -100,6 +104,20 @@ VITE_API_BASE_URL=http://localhost:5000/api
   - Tersedia tombol **Finalize Staging Sekarang** (`POST /api/orderbook/staging/finalize`) untuk memicu agregasi manual dan `TRUNCATE` staging.
 - **Riwayat Snapshot On-Demand:**
   - Tombol cepat **Capture Snapshot** (`POST /api/capture/orderbook`) untuk pengujian di luar jam bursa, serta daftar sesi `ORDERBOOK` (`GET /api/sessions?captureType=ORDERBOOK`) yang dapat diklik untuk melihat tabel Orderbook 10 level.
+
+### 4. Tab "Trading Stockbit"
+- **Status Akun Trading & Guard:**
+  - Menampilkan jenis akun aktif (`VIRTUAL` / `REAL`), saldo trading, nilai investasi, dan ekuitas (`GET /api/trade/portfolio?includeOrders=true`), serta tombol switch akun eksplisit (`POST /api/trade/account/switch`) dengan guard `expectedAccountType` agar order tidak salah akun.
+- **Portofolio Kepemilikan Saham:**
+  - Menampilkan daftar saham yang dimiliki (`balanceLot`, `availableLot`, avg price, P/L) beserta tombol aksi cepat untuk mengisi form **Beli** atau **Jual** secara otomatis.
+- **Form Order Beli / Jual ([`TradeOrderForm.jsx`](file:///d:/UserData/user/Code/stockCaptureApp/frontend/src/components/TradeOrderForm.jsx)):**
+  - Pencarian emiten & live quote (`GET /api/trade/quote/:symbol`: harga terakhir, Best Bid/Offer, `ARA`/`ARB`, tick size, saldo trading) sebelum mengirim order.
+  - Kalkulator fraksi harga BEI (`getIdxTickSize`, `snapPriceToIdxTick`, `stepPriceByIdxTick`) dan estimasi Break-Even Point jual (`calculateSellBreakEven`) di [`tradePriceHelpers.js`](file:///d:/UserData/user/Code/stockCaptureApp/frontend/src/utils/tradePriceHelpers.js).
+  - Mendukung mode harga **`LIMIT`**, **`HAKA`** (Best Offer), dan **`HAKI`** (Best Bid), validasi batas `ARA`/`ARB`, kecukupan saldo, proteksi anti-rugi jual (`preventLoss`), serta pilihan simulasi **Dry Run** maupun eksekusi **Live** (dengan konfirmasi eksplisit).
+- **Panel Daftar Order, Sync, Amend & Cancel ([`TradeOrdersPanel.jsx`](file:///d:/UserData/user/Code/stockCaptureApp/frontend/src/components/TradeOrdersPanel.jsx)):**
+  - Menampilkan daftar order dari Stockbit, tombol **Sync ke DB** (`POST /api/trade/orders/sync`), modal **Amend** harga/lot (`PATCH /api/trade/orders/:orderId`), dan **Cancel** (`POST /api/trade/orders/:orderId/cancel`) yang juga mendukung mode **Dry Run**.
+- **Riwayat Order Lokal (MySQL):**
+  - Tabel log transaksi dari `GET /api/trade/history` lengkap dengan filter emiten, arah (`BUY`/`SELL`), dan status order.
 
 ---
 
