@@ -2,10 +2,14 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_BUY_FEE_RATE,
+  DEFAULT_SELL_FEE_RATE,
   normalizeStockSymbol,
   normalizeOrderId,
   normalizePriceMode,
   getIdxTickSize,
+  snapPriceToIdxTick,
+  calculateBreakEvenSellPrice,
+  validateSellAntiLoss,
   validateOrderParams,
   validateAmendOrderParams,
   findManageableOrder,
@@ -18,6 +22,7 @@ import {
   parsePortfolioApiPayload,
   parseOrdersApiPayload,
   validateSellEligibility,
+  getTradingSymbolQuote,
   executeBuyOrder,
   executeSellOrder,
   executeAmendOrder,
@@ -30,6 +35,9 @@ function createMockTradePage({
   virtualBtnText = 'Virtual Area',
   portfolioPayload = null,
   ordersPayload = null,
+  orderbookPayload = null,
+  hasBuyButton = true,
+  domQuote = null,
   modalSide = 'BUY',
   availableLot = 5,
   placeOrderDisabled = false,
@@ -113,10 +121,22 @@ function createMockTradePage({
           json: async () => ordersPayload,
         });
       }
+      if (orderbookPayload && target.includes('/symbol/')) {
+        const symMatch = target.match(/\/symbol\/([A-Za-z0-9]+)/);
+        const sym = symMatch ? symMatch[1].toUpperCase() : 'BBCA';
+        await emitResponse({
+          url: () => `https://exodus.api.stockbit.com/company-price-feed/v2/orderbook/companies/${sym}`,
+          request: () => ({ method: () => 'GET' }),
+          status: () => 200,
+          headers: () => ({ 'content-type': 'application/json' }),
+          json: async () => orderbookPayload,
+        });
+      }
     },
     waitForSelector: async () => true,
     $: async (sel) => {
       if (sel === '[data-cy="company-buy-button"]') {
+        if (!hasBuyButton) return null;
         return {
           click: async () => {
             clicks.push('company-buy-button');
@@ -145,6 +165,16 @@ function createMockTradePage({
     },
     evaluate: async (fn, ...args) => {
       const src = fn.toString();
+      if (src.includes('lastPriceText')) {
+        return (
+          domQuote || {
+            companyName: hasBuyButton ? 'Bank Central Asia Tbk.' : null,
+            lastPriceText: hasBuyButton ? '5,825' : null,
+            priceChangePctText: hasBuyButton ? '-1.27%' : null,
+            notFound: !hasBuyButton,
+          }
+        );
+      }
       if (src.includes('badgeBestBidText')) {
         return {
           araText: marketContext.araText ?? (modalSide === 'BUY' ? '7,075' : '204'),
@@ -1041,6 +1071,157 @@ describe('StockbitTradeServiceTest (Unit)', () => {
         (err) => err.statusCode === 422 && err.code === 'INSUFFICIENT_BALANCE'
       );
       assert.ok(!balanceMock.clicks.includes('place-order'));
+    });
+
+    it('snapPriceToIdxTick, calculateBreakEvenSellPrice, dan validateSellAntiLoss bekerja akurat sesuai fraksi BEI', () => {
+      assert.strictEqual(snapPriceToIdxTick(149.3, 'ceil'), 150);
+      assert.strictEqual(snapPriceToIdxTick(5812, 'nearest'), 5800);
+      assert.strictEqual(snapPriceToIdxTick(5812, 'ceil'), 5825);
+
+      const bep = calculateBreakEvenSellPrice({ averagePrice: 149.3, sellFeeRate: DEFAULT_SELL_FEE_RATE });
+      assert.strictEqual(bep.minNonLossPrice, 150);
+      assert.ok(bep.rawBreakEvenPrice > 149.3);
+
+      const pass = validateSellAntiLoss({
+        price: 150,
+        averagePrice: 149.3,
+        sellFeeRate: DEFAULT_SELL_FEE_RATE,
+        symbol: 'AXIO',
+        preventLoss: true,
+      });
+      assert.strictEqual(pass.checked, true);
+      assert.strictEqual(pass.passed, true);
+
+      assert.throws(
+        () =>
+          validateSellAntiLoss({
+            price: 149,
+            averagePrice: 149.3,
+            sellFeeRate: DEFAULT_SELL_FEE_RATE,
+            symbol: 'AXIO',
+            preventLoss: true,
+          }),
+        (err) => err.statusCode === 422 && err.code === 'SELL_BELOW_BREAKEVEN'
+      );
+    });
+
+    it('executeSellOrder dengan preventLoss=true menolak harga jual di bawah BEP+fee dan meloloskan harga >= BEP', async () => {
+      const mock = createMockTradePage({
+        modalSide: 'SELL',
+        availableLot: 2,
+        portfolioPayload: {
+          data: {
+            trading_balance: 99985070,
+            result: [{ symbol: 'AXIO', available_lot: 2, balance_lot: 2, price: { market: 148, average: 149.3 } }],
+          },
+        },
+        marketContext: {
+          araText: '204',
+          arbText: '140',
+          badgeBestBidText: '148',
+          badgeBestOfferText: '149',
+        },
+      });
+
+      await assert.rejects(
+        () =>
+          executeSellOrder({
+            symbol: 'AXIO',
+            price: 149,
+            lot: 1,
+            dryRun: true,
+            preventLoss: true,
+            _deps: {
+              openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+              setupScraperPageFn: async () => mock.page,
+              closeBrowserSessionFn: async () => {},
+            },
+          }),
+        (err) => err.statusCode === 422 && err.code === 'SELL_BELOW_BREAKEVEN'
+      );
+
+      const okRes = await executeSellOrder({
+        symbol: 'AXIO',
+        price: 150,
+        lot: 1,
+        dryRun: true,
+        preventLoss: true,
+        _deps: {
+          openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+          setupScraperPageFn: async () => mock.page,
+          closeBrowserSessionFn: async () => {},
+        },
+      });
+      assert.strictEqual(okRes.antiLossCheck.checked, true);
+      assert.strictEqual(okRes.antiLossCheck.minNonLossPrice, 150);
+    });
+
+    it('getTradingSymbolQuote mengembalikan quote pasar lengkap (suggestedBuyPrice, ARA/ARB, bid/offer) tanpa mengubah akun', async () => {
+      const mock = createMockTradePage({
+        url: 'https://stockbit.com/symbol/AXIO',
+        orderbookPayload: {
+          data: {
+            lastprice: 152,
+            previous: 155,
+            percentage: -1.94,
+            bid: [{ price: 151, lot: 200, que_num: 12 }],
+            offer: [{ price: 152, lot: 150, que_num: 8 }],
+          },
+        },
+        domQuote: {
+          companyName: 'Tera Data Indonusa Tbk.',
+          lastPriceText: '152',
+          priceChangePctText: '-1.94%',
+          notFound: false,
+        },
+        marketContext: {
+          araText: '208',
+          arbText: '132',
+          prevText: '155',
+          badgeBestBidText: '151',
+          badgeBestOfferText: '152',
+          tradingBalanceText: '99,985,070',
+        },
+      });
+
+      const quoteRes = await getTradingSymbolQuote({
+        symbol: 'axio',
+        _deps: {
+          openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+          setupScraperPageFn: async () => mock.page,
+          closeBrowserSessionFn: async () => {},
+        },
+      });
+
+      assert.strictEqual(quoteRes.symbol, 'AXIO');
+      assert.strictEqual(quoteRes.accountStatus.accountType, 'VIRTUAL');
+      assert.strictEqual(quoteRes.quote.lastPrice, 152);
+      assert.strictEqual(quoteRes.quote.bestBid, 151);
+      assert.strictEqual(quoteRes.quote.bestOffer, 152);
+      assert.strictEqual(quoteRes.quote.ara, 208);
+      assert.strictEqual(quoteRes.quote.arb, 132);
+      assert.strictEqual(quoteRes.quote.suggestedBuyPrice, 152);
+      assert.strictEqual(quoteRes.quote.suggestedSellMarketPrice, 151);
+      assert.ok(!mock.clicks.some((c) => c.startsWith('switch-attempt')));
+
+      const notFoundMock = createMockTradePage({
+        url: 'https://stockbit.com/symbol/ZZZZ',
+        hasBuyButton: false,
+        domQuote: { companyName: null, lastPriceText: null, priceChangePctText: null, notFound: true },
+      });
+
+      await assert.rejects(
+        () =>
+          getTradingSymbolQuote({
+            symbol: 'ZZZZ',
+            _deps: {
+              openBrowserSessionFn: async () => ({ browser: {}, isConnected: true }),
+              setupScraperPageFn: async () => notFoundMock.page,
+              closeBrowserSessionFn: async () => {},
+            },
+          }),
+        (err) => err.statusCode === 404 && err.code === 'SYMBOL_NOT_FOUND'
+      );
     });
   });
 });

@@ -215,3 +215,12 @@ export async function getTradeHistory({ stockCode = '', side = '', accountType =
     count: data?.count ?? 0,
   };
 }
+
+/**
+ * Mengambil quote harga pasar live (lastPrice, bid/offer, ARA/ARB, tickSize, saran harga) untuk 1 emiten
+ */
+export async function getTradeSymbolQuote(symbol) {
+  const cleaned = String(symbol || '').trim().toUpperCase();
+  const { data } = await apiClient.get(`/trade/quote/${encodeURIComponent(cleaned)}`);
+  return data?.data ?? data;
+}

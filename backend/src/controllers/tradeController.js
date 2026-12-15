@@ -1,4 +1,5 @@
 import {
+  getTradingSymbolQuote,
   getTradingAccountStatus,
   switchTradingAccount,
   getTradingPortfolio,
@@ -12,8 +13,28 @@ import {
   validateAmendOrderParams,
   normalizeOrderId,
   normalizeAccountTypeInput,
+  normalizeStockSymbol,
 } from '../services/puppeteerService.js';
 import { getTradeOrderHistory } from '../models/tradeModel.js';
+
+/**
+ * Mencari dan mengambil quote harga pasar live (last, bid, offer, ARA/ARB, tickSize, saran harga) untuk 1 emiten.
+ * GET /api/trade/quote/:symbol
+ */
+export async function handleGetSymbolQuote(req, res, next) {
+  try {
+    const symbol = normalizeStockSymbol(req.params?.symbol);
+    const headless = req.query?.headless !== 'false';
+    const result = await getTradingSymbolQuote({ symbol, headless });
+    return res.status(200).json({
+      status: 'success',
+      data: result,
+    });
+  } catch (error) {
+    error.customMessage = error.statusCode ? error.message : 'Gagal mengambil quote harga pasar saham Stockbit';
+    next(error);
+  }
+}
 
 /**
  * Mengambil status akun trading saat ini (VIRTUAL / REAL) tanpa mengubah jenis akun.
@@ -225,6 +246,7 @@ export async function handleSellStock(req, res, next) {
       expectedAccountType = null,
       allowNonStandardTick = false,
       skipAraArbCheck = false,
+      preventLoss = false,
       headless = true,
     } = req.body || {};
 
@@ -250,6 +272,7 @@ export async function handleSellStock(req, res, next) {
       expectedAccountType: normalizedExpected,
       allowNonStandardTick: Boolean(allowNonStandardTick),
       skipAraArbCheck: Boolean(skipAraArbCheck),
+      preventLoss: Boolean(preventLoss),
       headless: headless !== false,
     });
 

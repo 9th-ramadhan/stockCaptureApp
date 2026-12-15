@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import {
+  handleGetSymbolQuote,
   handleGetTradeAccountStatus,
   handleSwitchTradeAccount,
   handleGetPortfolio,
@@ -18,7 +19,8 @@ const router = Router();
 router.get('/trade/account', handleGetTradeAccountStatus);
 router.post('/trade/account/switch', handleSwitchTradeAccount);
 
-// Portofolio kepemilikan & daftar order di Stockbit (+ sinkronisasi ke trade_orders)
+// Portofolio kepemilikan, quote harga emiten, & daftar order di Stockbit (+ sinkronisasi ke trade_orders)
+router.get('/trade/quote/:symbol', handleGetSymbolQuote);
 router.get('/trade/portfolio', handleGetPortfolio);
 router.get('/trade/orders', handleGetOrders);
 router.post('/trade/orders/sync', handleSyncTradeOrders);

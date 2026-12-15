@@ -789,6 +789,7 @@ Service di [stockbitTradeService.js](file:///d:/UserData/user/Code/stockCaptureA
 
 - **`GET /trade/account`:** Membaca status akun trading aktif saat ini (`VIRTUAL` / `REAL`) beserta saldo, nilai investasi, dan ekuitas tanpa mengubah jenis akun.
 - **`POST /trade/account/switch`:** Mengubah jenis akun (`{ "accountType": "VIRTUAL" | "REAL" }`) **hanya** ketika diminta secara eksplisit.
+- **`GET /trade/quote/:symbol`:** Mencari dan mengambil quote harga pasar live dari `/symbol/{symbol}` (`lastPrice`, `previousPrice`, `bestBid`, `bestOffer`, `ara`, `arb`, `tickSize`, `suggestedBuyPrice`, `suggestedSellMarketPrice`, `tradingBalance`, `buyFeeRate`, `sellFeeRate`) sebelum pengguna mengirim order.
 - **`GET /trade/portfolio`:** Membaca daftar kepemilikan saham (`holdings`, `balanceLot`, `availableLot`, P/L) dan status akun aktif (`?includeOrders=true` opsional untuk ikut mengambil daftar order).
 - **`GET /trade/orders`:** Mengambil daftar order aktif/riwayat hari ini dari `https://stockbit.com/trade/order` (tambahkan `?sync=true` untuk langsung menyinkronkan ke `trade_orders`).
 - **`POST /trade/orders/sync`:** Menyinkronkan status order terbaru (`OPEN`, `PARTIAL`, `MATCH`, `REJECTED`, `WITHDRAWN`, `lot_done`, `lot_open`, `price_average`, `amount_matched`, `fee`) dari `/trade/order` Stockbit ke tabel lokal `trade_orders` secara transaksional & idempoten (`{ "importUnmatched": true, "expectedAccountType": "VIRTUAL" }`).
@@ -814,12 +815,13 @@ Service di [stockbitTradeService.js](file:///d:/UserData/user/Code/stockCaptureA
     "skipBalanceCheck": false
   }
   ```
-- **`POST /trade/sell`:** Membuka `https://stockbit.com/trade/portfolio`, memvalidasi bahwa emiten sudah dimiliki (`lot <= availableLot`), memvalidasi rentang harga **ARA/ARB**, mengklik tombol `x` (`[data-cy="porto-list-button-close"]`) pada baris emiten tersebut, mendukung `priceMode` (`LIMIT` / `HAKA` / `HAKI`), lalu mengatur `lot` & `price`.
+- **`POST /trade/sell`:** Membuka `https://stockbit.com/trade/portfolio`, memvalidasi bahwa emiten sudah dimiliki (`lot <= availableLot`), memvalidasi rentang harga **ARA/ARB** serta proteksi opsional anti-rugi (`"preventLoss": true` menolak harga di bawah BEP + fee jual), mengklik tombol `x` (`[data-cy="porto-list-button-close"]`) pada baris emiten tersebut, mendukung `priceMode` (`LIMIT` / `HAKA` / `HAKI`), lalu mengatur `lot` & `price`.
   ```json
   {
     "symbol": "AXIO",
     "priceMode": "HAKI",
     "lot": 1,
+    "preventLoss": true,
     "dryRun": true,
     "expectedAccountType": "VIRTUAL"
   }

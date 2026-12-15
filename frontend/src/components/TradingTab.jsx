@@ -211,12 +211,22 @@ export default function TradingTab() {
     setOrderPreset({
       side: 'SELL',
       symbol: holding.symbol,
-      price: holding.currentPrice || holding.averagePrice || '',
+      holding,
       lot: holding.availableLot || 1,
       priceMode: 'LIMIT',
+      autoSearch: true,
     });
     setFormResetKey((prev) => prev + 1);
   };
+
+  const handleQuoteLoaded = useCallback((quoteRes) => {
+    if (quoteRes?.accountStatus) {
+      setAccountStatus(quoteRes.accountStatus);
+    }
+    if (quoteRes?.fetchedAt) {
+      setLastFetchedAt(quoteRes.fetchedAt);
+    }
+  }, []);
 
   const handleHistoryFilterSubmit = (e) => {
     e.preventDefault();
@@ -380,6 +390,7 @@ export default function TradingTab() {
           expectedAccountType={expectedAccountTypeParam}
           initialPreset={orderPreset}
           onOrderExecuted={handleOrderExecuted}
+          onQuoteLoaded={handleQuoteLoaded}
         />
 
         <section className="panel">

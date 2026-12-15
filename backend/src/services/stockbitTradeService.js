@@ -10,6 +10,7 @@ import {
   closeBrowserSession,
 } from './browserService.js';
 import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
+import { parseOrderbookApiResponse } from './orderbookScraperService.js';
 
 const PORTFOLIO_URL = 'https://stockbit.com/trade/portfolio';
 const ORDERS_URL = 'https://stockbit.com/trade/order';
@@ -108,6 +109,116 @@ export function getIdxTickSize(price) {
 }
 
 export const DEFAULT_BUY_FEE_RATE = 0.0015;
+export const DEFAULT_SELL_FEE_RATE = 0.0025;
+
+/**
+ * Membulatkan harga ke fraksi (tick size) resmi BEI terdekat sesuai arah (`nearest`, `ceil`, `floor`).
+ *
+ * @param {number} price
+ * @param {'nearest'|'ceil'|'floor'} [direction='nearest']
+ * @returns {number|null}
+ */
+export function snapPriceToIdxTick(price, direction = 'nearest') {
+  const num = Number(price);
+  if (!Number.isFinite(num) || num <= 0) return null;
+
+  const dir = String(direction || 'nearest').trim().toLowerCase();
+  const tick = getIdxTickSize(num);
+  let snapped;
+  if (dir === 'ceil') {
+    snapped = Math.ceil(num / tick) * tick;
+  } else if (dir === 'floor') {
+    snapped = Math.floor(num / tick) * tick;
+  } else {
+    snapped = Math.round(num / tick) * tick;
+  }
+
+  return Math.max(1, Math.round(snapped));
+}
+
+/**
+ * Menghitung harga impas jual minimum (BEP + estimasi biaya transaksi jual) yang sesuai tick BEI.
+ *
+ * @param {Object} params
+ * @param {number} params.averagePrice
+ * @param {number} [params.sellFeeRate=DEFAULT_SELL_FEE_RATE]
+ * @returns {{ averagePrice: number, sellFeeRate: number, rawBreakEvenPrice: number, minNonLossPrice: number }|null}
+ */
+export function calculateBreakEvenSellPrice({
+  averagePrice,
+  sellFeeRate = DEFAULT_SELL_FEE_RATE,
+} = {}) {
+  const avg = Number(averagePrice);
+  if (!Number.isFinite(avg) || avg <= 0) return null;
+
+  const rate =
+    Number.isFinite(Number(sellFeeRate)) && Number(sellFeeRate) >= 0 && Number(sellFeeRate) < 0.2
+      ? Number(sellFeeRate)
+      : DEFAULT_SELL_FEE_RATE;
+  const rawBreakEvenPrice = Number((avg / (1 - rate)).toFixed(4));
+  const minNonLossPrice = snapPriceToIdxTick(rawBreakEvenPrice, 'ceil');
+
+  return {
+    averagePrice: avg,
+    sellFeeRate: rate,
+    rawBreakEvenPrice,
+    minNonLossPrice,
+  };
+}
+
+/**
+ * Memvalidasi agar harga jual tidak berada di bawah titik impas (BEP + fee jual) ketika `preventLoss` aktif.
+ *
+ * @param {Object} params
+ * @param {number} params.price
+ * @param {number|null} [params.averagePrice=null]
+ * @param {number} [params.sellFeeRate=DEFAULT_SELL_FEE_RATE]
+ * @param {string} [params.symbol='']
+ * @param {boolean} [params.preventLoss=false]
+ * @returns {Object}
+ */
+export function validateSellAntiLoss({
+  price,
+  averagePrice = null,
+  sellFeeRate = DEFAULT_SELL_FEE_RATE,
+  symbol = '',
+  preventLoss = false,
+} = {}) {
+  const breakEven = calculateBreakEvenSellPrice({ averagePrice, sellFeeRate });
+  const numPrice = Math.round(Number(price) || 0);
+
+  if (!preventLoss || !breakEven) {
+    return {
+      checked: false,
+      passed: true,
+      price: numPrice,
+      averagePrice: breakEven?.averagePrice ?? (averagePrice ?? null),
+      sellFeeRate: breakEven?.sellFeeRate ?? sellFeeRate,
+      rawBreakEvenPrice: breakEven?.rawBreakEvenPrice ?? null,
+      minNonLossPrice: breakEven?.minNonLossPrice ?? null,
+    };
+  }
+
+  if (numPrice < breakEven.minNonLossPrice) {
+    throw createHttpError(
+      `Harga jual ${numPrice} untuk ${symbol || 'saham'} berada di bawah batas impas BEP + fee jual (${breakEven.minNonLossPrice}, rata-rata beli: ${breakEven.averagePrice}). Naikkan harga minimal ke ${breakEven.minNonLossPrice} atau nonaktifkan proteksi anti-rugi.`,
+      422,
+      'SELL_BELOW_BREAKEVEN',
+      {
+        symbol,
+        price: numPrice,
+        ...breakEven,
+      }
+    );
+  }
+
+  return {
+    checked: true,
+    passed: true,
+    price: numPrice,
+    ...breakEven,
+  };
+}
 
 /**
  * Menormalisasi mode harga order:
@@ -1350,10 +1461,12 @@ async function readModalMarketContext(page) {
       orderbookBids: [],
       orderbookOffers: [],
       buyFeeRate: DEFAULT_BUY_FEE_RATE,
+      sellFeeRate: DEFAULT_SELL_FEE_RATE,
     };
   }
 
   let buyFeeRate = DEFAULT_BUY_FEE_RATE;
+  let sellFeeRate = DEFAULT_SELL_FEE_RATE;
   if (raw.virtualFormula) {
     try {
       const parsedFormula = JSON.parse(raw.virtualFormula);
@@ -1363,6 +1476,14 @@ async function readModalMarketContext(page) {
         const parsedRate = Number(feeMatch[1]);
         if (Number.isFinite(parsedRate) && parsedRate >= 0 && parsedRate < 0.1) {
           buyFeeRate = parsedRate;
+        }
+      }
+      const sellFormula = String(parsedFormula?.state?.formula?.sell?.fee || parsedFormula?.state?.formula?.sell?.lot || '');
+      const sellMatch = sellFormula.match(/\*\s*(0\.[0-9]+)/);
+      if (sellMatch) {
+        const parsedSellRate = Number(sellMatch[1]);
+        if (Number.isFinite(parsedSellRate) && parsedSellRate >= 0 && parsedSellRate < 0.1) {
+          sellFeeRate = parsedSellRate;
         }
       }
     } catch {
@@ -1384,6 +1505,7 @@ async function readModalMarketContext(page) {
       .map(parseLocaleNumber)
       .filter((n) => Number.isFinite(n) && n > 0),
     buyFeeRate,
+    sellFeeRate,
   };
 }
 
@@ -1601,6 +1723,244 @@ async function submitOrderAndCaptureResult(page, { side, symbol, collector, time
     toastMessages,
     stockbitResponse: apiBody,
   };
+}
+
+/**
+ * Mencari dan mengambil quote harga pasar live (lastPrice, bestBid, bestOffer, ARA/ARB, tickSize,
+ * Trading Balance, serta saran harga beli/jual valid) untuk satu kode emiten dari `/symbol/{SYMBOL}`.
+ * Tidak pernah mengubah tipe akun trading.
+ *
+ * @param {Object} params
+ * @param {string} params.symbol
+ * @param {boolean} [params.headless=true]
+ * @param {Object} [params._deps={}]
+ * @returns {Promise<Object>}
+ */
+export async function getTradingSymbolQuote({ symbol, headless = true, _deps = {} } = {}) {
+  const normalizedSymbol = normalizeStockSymbol(symbol);
+  const {
+    openBrowserSessionFn = openBrowserSession,
+    setupScraperPageFn = setupScraperPage,
+    closeBrowserSessionFn = closeBrowserSession,
+    applyCookiesFn = applyCookies,
+  } = _deps;
+
+  return await withTradeLock(async () => {
+    let browser;
+    let page;
+    let isConnected = false;
+    let collector = null;
+    let orderbookListener = null;
+    const symbolUrl = `https://stockbit.com/symbol/${normalizedSymbol}`;
+
+    let orderbookParsed = null;
+    let orderbookPrevPrice = null;
+    let orderbookCompanyName = null;
+
+    try {
+      ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
+      page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
+      if (!isConnected) {
+        await applyCookiesFn(page);
+      }
+
+      collector = attachTradeApiCollector(page);
+      orderbookListener = async (res) => {
+        try {
+          const url = typeof res.url === 'function' ? res.url() : '';
+          if (!url.toLowerCase().includes('orderbook') || !url.toUpperCase().includes(normalizedSymbol)) {
+            return;
+          }
+          const status = typeof res.status === 'function' ? res.status() : 200;
+          if (status !== 200 || typeof res.json !== 'function') return;
+          const json = await res.json();
+          const parsed = parseOrderbookApiResponse(json);
+          if (parsed && (parsed.orderbookList.length > 0 || parsed.lastPrice !== null)) {
+            orderbookParsed = parsed;
+          }
+          const root = json?.data && typeof json.data === 'object' ? json.data : json;
+          const rawPrev = parseLocaleNumber(
+            root?.previous ?? root?.prev ?? root?.previous_price ?? root?.close_prev ?? root?.open_prev
+          );
+          if (Number.isFinite(rawPrev) && rawPrev > 0) {
+            orderbookPrevPrice = Math.round(rawPrev);
+          }
+          if (typeof root?.name === 'string' && root.name.trim()) {
+            orderbookCompanyName = root.name.trim();
+          } else if (typeof root?.company_name === 'string' && root.company_name.trim()) {
+            orderbookCompanyName = root.company_name.trim();
+          }
+        } catch {
+          // Abaikan error sekunder saat parsing orderbook API
+        }
+      };
+
+      if (typeof page.on === 'function') {
+        page.on('response', orderbookListener);
+      }
+
+      await gotoAndEnsureAuthenticated(page, symbolUrl);
+      await page
+        .waitForSelector('[data-cy="company-buy-button"], main#main-container', { timeout: 18000 })
+        .catch(() => {});
+      await new Promise((r) => setTimeout(r, 1500));
+
+      const authErr = collector.getAuthError();
+      if (authErr) throw authErr;
+
+      let accountStatus = await inspectAccountStatusOnPage(page, collector);
+
+      const buyBtn = await page.$('[data-cy="company-buy-button"]');
+      const domQuote = await page
+        .evaluate(() => {
+          const main = document.querySelector('main#main-container') || document.body;
+          if (!main) return null;
+          const text = main.innerText || '';
+          const heading = main.querySelector('h1, h2');
+          const companyName = heading ? (heading.innerText || '').trim().split('\n')[0] : null;
+          const priceMatch = text.match(/([0-9.,]+)\s+([+-]?[0-9.,]+)\s+\(([+-]?[0-9.,]+%)\)/);
+          const notFound = /halaman\s+tidak\s+ditemukan|page\s+not\s+found|symbol\s+not\s+found/i.test(text);
+          return {
+            companyName,
+            lastPriceText: priceMatch ? priceMatch[1] : null,
+            priceChangePctText: priceMatch ? priceMatch[3] : null,
+            notFound,
+          };
+        })
+        .catch(() => null);
+
+      const domLastPrice = parseLocaleNumber(domQuote?.lastPriceText);
+      const domChangePct = parseLocaleNumber(domQuote?.priceChangePctText);
+
+      if (!buyBtn && !orderbookParsed && (!Number.isFinite(domLastPrice) || domLastPrice <= 0)) {
+        throw createHttpError(
+          `Emiten "${normalizedSymbol}" tidak ditemukan atau komponen harga tidak tersedia di ${symbolUrl}.`,
+          404,
+          'SYMBOL_NOT_FOUND',
+          { symbol: normalizedSymbol, symbolUrl }
+        );
+      }
+
+      let marketContext = {
+        ara: null,
+        arb: null,
+        prev: null,
+        tradingBalance: null,
+        badgeBestBid: null,
+        badgeBestOffer: null,
+        orderbookBids: [],
+        orderbookOffers: [],
+        buyFeeRate: DEFAULT_BUY_FEE_RATE,
+        sellFeeRate: DEFAULT_SELL_FEE_RATE,
+      };
+      let priceMeta = null;
+
+      if (buyBtn) {
+        await buyBtn.click();
+        await page.waitForSelector('.ant-modal-content', { timeout: 10000 }).catch(() => {});
+        await new Promise((r) => setTimeout(r, 600));
+        accountStatus = await inspectAccountStatusOnPage(page, collector);
+        const located = await locateTransactionModalInputs(page, 'BUY').catch(() => null);
+        priceMeta = located?.priceMeta || null;
+        marketContext = await readModalMarketContext(page);
+        await closeActiveModalIfAny(page);
+      }
+
+      const apiBids = (orderbookParsed?.orderbookList || [])
+        .filter((row) => row.bidPrice > 0)
+        .map((row) => ({ price: row.bidPrice, lot: row.bidLot ?? 0, freq: row.bidFreq ?? 0 }));
+      const apiOffers = (orderbookParsed?.orderbookList || [])
+        .filter((row) => row.offerPrice > 0)
+        .map((row) => ({ price: row.offerPrice, lot: row.offerLot ?? 0, freq: row.offerFreq ?? 0 }));
+
+      const bids =
+        apiBids.length > 0
+          ? apiBids
+          : marketContext.orderbookBids.map((p) => ({ price: p, lot: null, freq: null }));
+      const offers =
+        apiOffers.length > 0
+          ? apiOffers
+          : marketContext.orderbookOffers.map((p) => ({ price: p, lot: null, freq: null }));
+
+      const bestBid =
+        (Number.isFinite(marketContext.badgeBestBid) && marketContext.badgeBestBid > 0
+          ? Math.round(marketContext.badgeBestBid)
+          : null) ??
+        (bids.length > 0 ? bids[0].price : null);
+      const bestOffer =
+        (Number.isFinite(marketContext.badgeBestOffer) && marketContext.badgeBestOffer > 0
+          ? Math.round(marketContext.badgeBestOffer)
+          : null) ??
+        (offers.length > 0 ? offers[0].price : null);
+
+      const lastPrice =
+        orderbookParsed?.lastPrice ??
+        (Number.isFinite(domLastPrice) && domLastPrice > 0 ? Math.round(domLastPrice) : null) ??
+        bestOffer ??
+        bestBid ??
+        marketContext.prev ??
+        orderbookPrevPrice ??
+        null;
+      const previousPrice = marketContext.prev ?? orderbookPrevPrice ?? null;
+      const priceChangePct =
+        orderbookParsed?.priceChangePct ??
+        (Number.isFinite(domChangePct) ? domChangePct : null);
+
+      const normalizeSuggestedPrice = (raw) => {
+        if (!Number.isFinite(raw) || raw <= 0) return null;
+        let p = snapPriceToIdxTick(raw, 'nearest');
+        if (marketContext.ara && p > marketContext.ara) p = marketContext.ara;
+        if (marketContext.arb && p < marketContext.arb) p = marketContext.arb;
+        return p;
+      };
+
+      const suggestedBuyPrice = normalizeSuggestedPrice(
+        bestOffer ?? lastPrice ?? bestBid ?? previousPrice
+      );
+      const suggestedSellMarketPrice = normalizeSuggestedPrice(
+        bestBid ?? lastPrice ?? bestOffer ?? previousPrice
+      );
+      const refPrice = suggestedBuyPrice || lastPrice || bestOffer || bestBid || previousPrice || 100;
+      const tickSize = priceMeta?.step > 1 ? priceMeta.step : getIdxTickSize(refPrice);
+
+      return {
+        symbol: normalizedSymbol,
+        companyName: orderbookCompanyName || domQuote?.companyName || null,
+        accountStatus,
+        marketSession: getMarketSession(),
+        quote: {
+          lastPrice,
+          previousPrice,
+          priceChangePct,
+          bestBid,
+          bestOffer,
+          ara: marketContext.ara,
+          arb: marketContext.arb,
+          tickSize,
+          suggestedBuyPrice,
+          suggestedSellMarketPrice,
+          tradingBalance: marketContext.tradingBalance,
+          buyFeeRate: marketContext.buyFeeRate,
+          sellFeeRate: marketContext.sellFeeRate,
+          bids,
+          offers,
+        },
+        fetchedAt: new Date().toISOString(),
+      };
+    } finally {
+      if (orderbookListener) {
+        if (typeof page?.off === 'function') {
+          page.off('response', orderbookListener);
+        } else if (typeof page?.removeListener === 'function') {
+          page.removeListener('response', orderbookListener);
+        }
+      }
+      if (collector) collector.detach();
+      if (browser) {
+        await closeBrowserSessionFn(browser, isConnected, page ? [page] : []);
+      }
+    }
+  });
 }
 
 /**
@@ -2228,6 +2588,7 @@ export async function executeSellOrder({
   expectedAccountType = null,
   allowNonStandardTick = false,
   skipAraArbCheck = false,
+  preventLoss = false,
   headless = true,
   persistToDb = true,
   _deps = {},
@@ -2335,6 +2696,7 @@ export async function executeSellOrder({
       let priceResolution;
       let effectivePrice;
       let araArbBounds;
+      let antiLossCheck;
       try {
         priceResolution = resolveHakaHakiPrice({
           priceMode: validated.priceMode,
@@ -2360,6 +2722,14 @@ export async function executeSellOrder({
           arb: marketContext.arb,
           symbol: validated.symbol,
           skipAraArbCheck: Boolean(skipAraArbCheck),
+        });
+
+        antiLossCheck = validateSellAntiLoss({
+          price: effectivePrice,
+          averagePrice: holdingBefore.averagePrice,
+          sellFeeRate: marketContext.sellFeeRate,
+          symbol: validated.symbol,
+          preventLoss: Boolean(preventLoss),
         });
       } catch (validationErr) {
         await closeActiveModalIfAny(page);
@@ -2396,6 +2766,7 @@ export async function executeSellOrder({
           holdingBefore,
           priceResolution,
           marketBounds,
+          antiLossCheck,
           requestedOrder: {
             priceMode: validated.priceMode,
             price: effectivePrice,
@@ -2459,6 +2830,7 @@ export async function executeSellOrder({
         holdingBefore,
         priceResolution,
         marketBounds,
+        antiLossCheck,
         order: {
           priceMode: validated.priceMode,
           price: effectivePrice,

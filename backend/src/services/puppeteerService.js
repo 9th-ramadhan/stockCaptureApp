@@ -119,11 +119,15 @@ export {
 // 6. Re-export Trading Saham Stockbit (Buy/Sell, Amend/Cancel, Status Akun, Portfolio, Orders)
 export {
   DEFAULT_BUY_FEE_RATE,
+  DEFAULT_SELL_FEE_RATE,
   withTradeLock,
   normalizeStockSymbol,
   normalizeOrderId,
   normalizePriceMode,
   getIdxTickSize,
+  snapPriceToIdxTick,
+  calculateBreakEvenSellPrice,
+  validateSellAntiLoss,
   validateOrderParams,
   validateAmendOrderParams,
   findManageableOrder,
@@ -137,6 +141,7 @@ export {
   parsePortfolioDomSnapshot,
   parseOrdersApiPayload,
   validateSellEligibility,
+  getTradingSymbolQuote,
   getTradingAccountStatus,
   switchTradingAccount,
   getTradingPortfolio,

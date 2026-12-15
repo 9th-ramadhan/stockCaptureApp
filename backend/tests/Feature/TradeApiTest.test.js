@@ -167,4 +167,19 @@ describe('TradeApiTest (Feature)', () => {
     });
     assert.strictEqual(badAmendMode.status, 400);
   });
+
+  it('GET /api/trade/quote/:symbol menolak simbol tidak valid dengan HTTP 400 & POST /api/trade/sell menerima flag preventLoss', async () => {
+    const badQuote = await fetch(`${baseUrl}/api/trade/quote/X`);
+    assert.strictEqual(badQuote.status, 400);
+    const badQuoteJson = await badQuote.json();
+    assert.strictEqual(badQuoteJson.status, 'error');
+    assert.strictEqual(badQuoteJson.requiresLogin, false);
+
+    const badSellWithPreventLoss = await fetch(`${baseUrl}/api/trade/sell`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbol: 'AXIO', price: 0, lot: 1, preventLoss: true }),
+    });
+    assert.strictEqual(badSellWithPreventLoss.status, 400);
+  });
 });
