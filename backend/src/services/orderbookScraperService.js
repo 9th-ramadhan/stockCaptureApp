@@ -2,7 +2,7 @@ import { performance } from 'perf_hooks';
 import { saveStockCapture } from '../models/stockModel.js';
 import { getMarketSession } from '../utils/marketScheduleHelper.js';
 import { parseAbbreviatedNumber } from '../utils/formatters.js';
-import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
+import { ensurePageAuthenticated, isAuthFlowUrl } from './authSessionService.js';
 import { decodeStockbitBinaryFrame, mergeBidOfferLevels } from '../utils/stockbitProtoDecoder.js';
 import {
   openBrowserSession,
@@ -28,7 +28,7 @@ export async function getWatchlistSymbols(page) {
     timeout: 30000,
   });
 
-  // Jika dialihkan ke halaman login / OTP (cookies kedaluwarsa)
+  // Jika dialihkan ke halaman login / OTP
   if (isAuthFlowUrl(page.url())) {
     await ensurePageAuthenticated(page, 'https://stockbit.com/watchlist');
   }
@@ -368,7 +368,7 @@ export async function extractOrderbookOnly(
       timeout: 30000,
     });
 
-    // Jika terdeteksi dialihkan ke form login / OTP (cookies kedaluwarsa)
+    // Jika terdeteksi dialihkan ke form login / OTP
     if (isAuthFlowUrl(page.url())) {
       await ensurePageAuthenticated(page, url);
     }
@@ -535,7 +535,6 @@ export async function captureOrderbookSnapshotOnly(
     openBrowserSessionFn = openBrowserSession,
     closeBrowserSessionFn = closeBrowserSession,
     setupScraperPageFn = setupScraperPage,
-    applyCookiesFn = applyCookies,
     getWatchlistSymbolsFn = getWatchlistSymbols,
     extractOrderbookOnlyFn = extractOrderbookOnly,
     saveStockCaptureFn = saveStockCapture,
@@ -568,10 +567,6 @@ export async function captureOrderbookSnapshotOnly(
         blockHeavyResources: true,
       });
       try {
-        const hasCookies = isConnected ? true : await applyCookiesFn(initPage);
-        if (!hasCookies) {
-          throw new Error('Sesi cookies.json diperlukan untuk membaca watchlist Stockbit.');
-        }
         targetSymbols = await getWatchlistSymbolsFn(initPage);
       } finally {
         await closePagesCleanly([initPage]);
@@ -597,7 +592,6 @@ export async function captureOrderbookSnapshotOnly(
       batchStartTime,
       startedAt,
       logSummary: false,
-      applyCookiesFn,
       setupPageFn: setupScraperPageFn,
       processSymbol: async ({ page, symbol }) => {
         const obData = await extractOrderbookOnlyFn(page, symbol);

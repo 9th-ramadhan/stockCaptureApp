@@ -9,7 +9,7 @@ import {
   setupScraperPage,
   closeBrowserSession,
 } from './browserService.js';
-import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
+import { ensurePageAuthenticated, isAuthFlowUrl } from './authSessionService.js';
 import { parseOrderbookApiResponse } from './orderbookScraperService.js';
 
 const PORTFOLIO_URL = 'https://stockbit.com/trade/portfolio';
@@ -1742,7 +1742,6 @@ export async function getTradingSymbolQuote({ symbol, headless = true, _deps = {
     openBrowserSessionFn = openBrowserSession,
     setupScraperPageFn = setupScraperPage,
     closeBrowserSessionFn = closeBrowserSession,
-    applyCookiesFn = applyCookies,
   } = _deps;
 
   return await withTradeLock(async () => {
@@ -1760,9 +1759,6 @@ export async function getTradingSymbolQuote({ symbol, headless = true, _deps = {
     try {
       ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
       page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
-      if (!isConnected) {
-        await applyCookiesFn(page);
-      }
 
       collector = attachTradeApiCollector(page);
       orderbookListener = async (res) => {
@@ -1976,7 +1972,6 @@ export async function getTradingAccountStatus({ headless = true, _deps = {} } = 
     openBrowserSessionFn = openBrowserSession,
     setupScraperPageFn = setupScraperPage,
     closeBrowserSessionFn = closeBrowserSession,
-    applyCookiesFn = applyCookies,
   } = _deps;
 
   return await withTradeLock(async () => {
@@ -1988,9 +1983,6 @@ export async function getTradingAccountStatus({ headless = true, _deps = {} } = 
     try {
       ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
       page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
-      if (!isConnected) {
-        await applyCookiesFn(page);
-      }
 
       collector = attachTradeApiCollector(page);
       await gotoAndEnsureAuthenticated(page, PORTFOLIO_URL);
@@ -2050,7 +2042,6 @@ export async function switchTradingAccount({ accountType, headless = true, _deps
     openBrowserSessionFn = openBrowserSession,
     setupScraperPageFn = setupScraperPage,
     closeBrowserSessionFn = closeBrowserSession,
-    applyCookiesFn = applyCookies,
   } = _deps;
 
   return await withTradeLock(async () => {
@@ -2062,9 +2053,6 @@ export async function switchTradingAccount({ accountType, headless = true, _deps
     try {
       ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
       page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
-      if (!isConnected) {
-        await applyCookiesFn(page);
-      }
 
       collector = attachTradeApiCollector(page);
       await gotoAndEnsureAuthenticated(page, PORTFOLIO_URL);
@@ -2106,7 +2094,6 @@ export async function getTradingPortfolio({ headless = true, includeOrders = fal
     openBrowserSessionFn = openBrowserSession,
     setupScraperPageFn = setupScraperPage,
     closeBrowserSessionFn = closeBrowserSession,
-    applyCookiesFn = applyCookies,
   } = _deps;
 
   return await withTradeLock(async () => {
@@ -2118,9 +2105,6 @@ export async function getTradingPortfolio({ headless = true, includeOrders = fal
     try {
       ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
       page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
-      if (!isConnected) {
-        await applyCookiesFn(page);
-      }
 
       collector = attachTradeApiCollector(page);
       await gotoAndEnsureAuthenticated(page, PORTFOLIO_URL);
@@ -2178,7 +2162,6 @@ export async function getTradingOrders({ headless = true, _deps = {} } = {}) {
     openBrowserSessionFn = openBrowserSession,
     setupScraperPageFn = setupScraperPage,
     closeBrowserSessionFn = closeBrowserSession,
-    applyCookiesFn = applyCookies,
   } = _deps;
 
   return await withTradeLock(async () => {
@@ -2190,9 +2173,6 @@ export async function getTradingOrders({ headless = true, _deps = {} } = {}) {
     try {
       ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
       page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
-      if (!isConnected) {
-        await applyCookiesFn(page);
-      }
 
       collector = attachTradeApiCollector(page);
       await gotoAndEnsureAuthenticated(page, ORDERS_URL);
@@ -2319,7 +2299,6 @@ export async function executeBuyOrder({
     openBrowserSessionFn = openBrowserSession,
     setupScraperPageFn = setupScraperPage,
     closeBrowserSessionFn = closeBrowserSession,
-    applyCookiesFn = applyCookies,
     saveTradeOrderFn = saveTradeOrder,
   } = _deps;
 
@@ -2333,9 +2312,6 @@ export async function executeBuyOrder({
     try {
       ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
       page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
-      if (!isConnected) {
-        await applyCookiesFn(page);
-      }
 
       collector = attachTradeApiCollector(page);
       await gotoAndEnsureAuthenticated(page, symbolUrl);
@@ -2608,7 +2584,6 @@ export async function executeSellOrder({
     openBrowserSessionFn = openBrowserSession,
     setupScraperPageFn = setupScraperPage,
     closeBrowserSessionFn = closeBrowserSession,
-    applyCookiesFn = applyCookies,
     saveTradeOrderFn = saveTradeOrder,
   } = _deps;
 
@@ -2621,9 +2596,6 @@ export async function executeSellOrder({
     try {
       ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
       page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
-      if (!isConnected) {
-        await applyCookiesFn(page);
-      }
 
       collector = attachTradeApiCollector(page);
       await gotoAndEnsureAuthenticated(page, PORTFOLIO_URL);
@@ -2987,7 +2959,6 @@ export async function executeAmendOrder({
     openBrowserSessionFn = openBrowserSession,
     setupScraperPageFn = setupScraperPage,
     closeBrowserSessionFn = closeBrowserSession,
-    applyCookiesFn = applyCookies,
     updateTradeOrderByStockbitIdFn = updateTradeOrderByStockbitId,
   } = _deps;
 
@@ -3000,9 +2971,6 @@ export async function executeAmendOrder({
     try {
       ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
       page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
-      if (!isConnected) {
-        await applyCookiesFn(page);
-      }
 
       collector = attachTradeApiCollector(page);
       await gotoAndEnsureAuthenticated(page, ORDERS_URL);
@@ -3266,7 +3234,6 @@ export async function executeCancelOrder({
     openBrowserSessionFn = openBrowserSession,
     setupScraperPageFn = setupScraperPage,
     closeBrowserSessionFn = closeBrowserSession,
-    applyCookiesFn = applyCookies,
     updateTradeOrderByStockbitIdFn = updateTradeOrderByStockbitId,
   } = _deps;
 
@@ -3279,9 +3246,6 @@ export async function executeCancelOrder({
     try {
       ({ browser, isConnected } = await openBrowserSessionFn({ headless }));
       page = await setupScraperPageFn(browser, { isConnected, blockHeavyResources: false });
-      if (!isConnected) {
-        await applyCookiesFn(page);
-      }
 
       collector = attachTradeApiCollector(page);
       await gotoAndEnsureAuthenticated(page, ORDERS_URL);

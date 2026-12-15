@@ -142,16 +142,16 @@ backend/
 │   │   ├── stockRoutes.js               # Definisi rute streaming, capture, sessions, & auth
 │   │   └── tradeRoutes.js               # Definisi rute trading saham & portofolio Stockbit
 │   ├── scripts/
+│   │   ├── openInteractiveLogin.js      # Helper membuka Chrome interaktif untuk login Stockbit
 │   │   ├── runnerHelper.js              # Helper jam trading, argumen CLI & ringkasan batch
 │   │   ├── runOrderbookStream.js        # Runner penjadwalan Orderbook stream (09:55 WITA)
 │   │   ├── runOrderbookSnapshot.js      # Runner snapshot Orderbook on-demand
 │   │   ├── runDailyBroksum.js           # Runner penjadwalan Broker Summary (17:25 WITA)
-│   │   ├── runDailyCapture.js           # Runner gabungan legacy
-│   │   └── saveLoginSession.js          # Helper login interaktif simpan cookies
+│   │   └── runDailyCapture.js           # Runner gabungan legacy
 │   ├── services/
 │   │   ├── puppeteerService.js          # Facade arsitektural (re-export seluruh sub-service)
-│   │   ├── browserService.js            # Deteksi Chromium, worker pool paralel & resource block
-│   │   ├── authCookieService.js         # Manajemen cookies.json, OTP guard & sesi Stockbit
+│   │   ├── browserService.js            # Koneksi Chrome interaktif (CDP) & worker pool paralel
+│   │   ├── authSessionService.js        # Peluncuran Chrome interaktif, OTP/auth guard & sesi Stockbit
 │   │   ├── orderbookStreamService.js    # CDP WebSocket, orderbookEvents (SSE) & flush 30s
 │   │   ├── orderbookScraperService.js   # Scraper snapshot Orderbook & daftar Watchlist
 │   │   ├── brokerSummaryScraperService.js # Scraper Broker Summary harian & rentang historis
@@ -165,7 +165,6 @@ backend/
 │   ├── Feature/                         # Feature test API Express, error handler & SSE
 │   └── Unit/                            # Unit test parser, schedule, auth, worker pool & events
 ├── .env.example                         # Template konfigurasi environment
-├── cookies.json                         # Sesi Stockbit aktif (JANGAN DI-COMMIT)
 ├── package.json                         # Dependensi dan npm scripts
 ├── run_orderbook_stream.bat             # Wrapper batch Orderbook Task Scheduler
 ├── run_broksum_task.bat                 # Wrapper batch Broker Summary Task Scheduler
@@ -222,10 +221,10 @@ Seluruh perintah operasional di bawah ini dijalankan dari direktori `backend/`:
 |---|---|---|
 | `start` | `npm start` | Menjalankan server API & SSE Express dalam mode produksi/reguler |
 | `dev` | `npm run dev` | Menjalankan server Express dengan `--watch` (auto-reload saat kode diubah) |
-| `login` | `npm run login` | Membuka sesi login Stockbit interaktif dan menyimpan cookie ke `cookies.json` |
+| `login` | `npm run login` | Meluncurkan Chrome web interaktif (profil persisten) ke halaman login Stockbit |
 | `db:migrate` | `npm run db:migrate` | Membuat database `stock_capture_db` (jika belum ada) dan menjalankan migrasi bertahap |
 | `db:backup` | `npm run db:backup` | Mengekspor seluruh isi database ke berkas `.sql` di `database/backups/` via `mysqldump` |
-| `db:fresh` | `npm run db:fresh` | Backup SQL otomatis (opsional lewati dengan `--skip-backup`), lalu `DROP` & migrasi ulang |
+| `db:fresh` | `npm run db:fresh` | Backup SQL otomatis (opsional lewati dengan `--no-backup`), lalu `DROP` & migrasi ulang |
 | `stream:orderbook` | `npm run stream:orderbook` | Menjalankan streaming real-time Orderbook (otomatis fallback snapshot jika di luar jam bursa) |
 | `capture:orderbook` | `npm run capture:orderbook` | Mengambil snapshot Orderbook terakhir secara paralel (*on-demand*) untuk watchlist |
 | `capture:broksum` | `npm run capture:broksum` | Mengambil rekap Broker Summary harian atau rentang tanggal historis secara paralel |
@@ -241,11 +240,11 @@ npm start                        # Jalankan server HTTP + SSE reguler
 npm run dev                      # Jalankan server dengan hot-reload (node --watch)
 
 # 2. Autentikasi & Pemeliharaan Database
-npm run login                    # Login manual Stockbit dan simpan ke cookies.json
+npm run login                    # Buka Chrome web interaktif untuk login Stockbit (profil persisten)
 npm run db:migrate               # Jalankan migrasi skema & tabel staging/summary
 npm run db:backup                # Backup database menjadi file SQL dump
 npm run db:fresh                 # Backup otomatis lalu reset bersih database (untuk demo)
-npm run db:fresh -- --skip-backup # Reset bersih database tanpa membuat backup baru
+npm run db:fresh -- --no-backup  # Reset bersih database tanpa membuat backup baru
 
 # 3. Capture & Streaming Data Stockbit
 npm run stream:orderbook         # Mulai real-time streaming Orderbook (Mode 2)
@@ -276,11 +275,10 @@ File `.env` hanya menyimpan parameter infrastruktur, kredensial database, autent
 | `DB_USER` | String | `root` | Username MySQL |
 | `DB_PASSWORD` | String | `""` | Password database |
 | `DB_NAME` | String | `stock_capture_db` | Nama database |
-| `COOKIES_PATH`| String | `./cookies.json` | Path file cookies Stockbit (jika tidak memakai `CHROME_BROWSER_URL`) |
-| `CHROME_BROWSER_URL` | String | `""` | URL Chrome Remote Debugging (mis. `http://127.0.0.1:9222`) untuk memakai sesi Chrome asli tanpa `cookies.json` |
+| `CHROME_BROWSER_URL` | String | `http://127.0.0.1:9222` | URL Chrome Remote Debugging untuk terhubung ke jendela Chrome web interaktif |
+| `CHROME_USER_DATA_DIR` | String | `C:\ChromeStockbitProfile` | Direktori profil persisten Chrome yang menyimpan sesi login Stockbit |
 | `CORS_ORIGINS` | String | `http://localhost:5173,http://127.0.0.1:5173` | Daftar origin frontend yang diizinkan oleh middleware CORS (dipisahkan koma) |
-| `STOCKBIT_COOKIES` | String | `""` | Opsional: cookies Stockbit langsung dalam format JSON string |
-| `CHROME_BIN` | String | `""` | Opsional: jalur executable Chrome/Chromium kustom jika tidak terdeteksi otomatis |
+| `CHROME_BIN` | String | `""` | Opsional: jalur executable Google Chrome kustom jika tidak terdeteksi otomatis |
 
 ---
 
@@ -415,37 +413,29 @@ CREATE TABLE orderbook_session_summaries (
 
 ---
 
-## 🍪 Manajemen Sesi & Autentikasi Stockbit
+## 🌐 Manajemen Sesi & Autentikasi Stockbit (Chrome Web Interaktif)
 
-Stockbit mewajibkan sesi login aktif untuk mengakses data Watchlist, Orderbook real-time, dan Broker Summary.
+Stockbit mewajibkan sesi login aktif untuk mengakses data Watchlist, Orderbook real-time, Broker Summary, dan Trading. Aplikasi ini menggunakan **Google Chrome asli dengan profil persisten (`CHROME_USER_DATA_DIR`) dan Remote Debugging (`CHROME_BROWSER_URL`)** — tanpa mengekspor/mengelola file cookie manual karena seluruh token `HttpOnly`, subdomain (`api.stockbit.com`, `wss-*.stockbit.com`), dan *refresh token* dikelola langsung oleh Chrome.
 
 > [!NOTE]
-> **Fallback auto-relogin saat scraping dinonaktifkan:** Jika sesi kedaluwarsa atau belum login, sistem tidak lagi memunculkan jendela login otomatis di tengah proses scraping dan langsung mengembalikan error autentikasi (`401`).
+> **Fallback auto-relogin saat scraping dinonaktifkan:** Jika sesi Chrome ter-logout atau kedaluwarsa, proses scraping/trading tidak memunculkan modal login otomatis di tengah job dan langsung mengembalikan error autentikasi (`401`).
 
-### 1. Metode Direkomendasikan: Connect ke Chrome Asli (`CHROME_BROWSER_URL`)
-Metode ini **tidak membutuhkan `cookies.json`** dan **tidak bergantung pada `npm run login`**, karena backend terhubung langsung ke jendela Google Chrome asli yang sudah Anda login-kan secara manual:
+### Cara Menjalankan Login Web Interaktif
 
-1. Jalankan Google Chrome dengan flag `--remote-debugging-port=9222` dan folder profil khusus (`--user-data-dir`):
-   ```powershell
-   "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="C:\ChromeStockbitProfile"
-   ```
-   *(Anda juga bisa membuat shortcut Chrome di Desktop dengan target argumen di atas.)*
-2. Di jendela Chrome yang terbuka, login ke [https://stockbit.com](https://stockbit.com) secara manual **satu kali saja**. Seluruh cookie `HttpOnly`, subdomain (`api.stockbit.com`, `wss-*.stockbit.com`), dan sesi login tersimpan permanen di folder `C:\ChromeStockbitProfile`.
-3. Aktifkan konfigurasi berikut di file `backend/.env`:
+1. Pastikan konfigurasi di `backend/.env` aktif:
    ```env
    CHROME_BROWSER_URL=http://127.0.0.1:9222
+   CHROME_USER_DATA_DIR=C:\ChromeStockbitProfile
    ```
-4. Biarkan jendela Chrome tersebut tetap terbuka. Saat runner (`npm run stream:orderbook`, `npm run capture:broksum`, `npm run capture:orderbook`) atau endpoint API dijalankan, backend akan membuka tab sementara di Chrome tersebut, mengambil data, menutup tab sementara, lalu memutus koneksi (`disconnect`) tanpa menutup browser Anda.
-
-### 2. Metode Alternatif: Export `cookies.json` (Mode Headless Terpisah)
-Jika `CHROME_BROWSER_URL` dikosongkan, Puppeteer berjalan menggunakan instance Chromium terpisah dan membaca `backend/cookies.json`:
-
-- **Penting:** Jangan gunakan `document.cookie` di DevTools Console karena Stockbit menyimpan token autentikasi pada cookie `HttpOnly` dan subdomain `api.stockbit.com` (seperti `sb_social_access_token` dan `sb_social_refresh_token`) yang tidak terbaca oleh `document.cookie`.
-- Gunakan ekstensi browser yang mengekspor **JSON Array polos tanpa enkripsi** (misalnya **Cookie-Editor** oleh *Moustachauve* -> **Export -> JSON**, bukan format terenkripsi `version: 2`).
-- Pastikan seluruh domain Stockbit berikut ikut terekspor ke dalam satu array `[ ... ]` di `backend/cookies.json`:
-  - `stockbit.com` (termasuk `credentialStorage`, `gen-websocket`)
-  - `api.stockbit.com` (`sb_social_access_token`, `sb_social_refresh_token`)
-  - `terminal.stockbit.com`, `wss-jkt.trading.stockbit.com`, `wssocial.stockbit.com`
+2. Jalankan perintah siap pakai berikut dari folder `backend/`:
+   ```powershell
+   npm run login
+   ```
+   *(Atau panggil endpoint `POST /api/auth/login`.)*
+   - Jika Chrome interaktif belum berjalan, script otomatis meluncurkan Google Chrome dengan `--remote-debugging-port=9222 --user-data-dir="C:\ChromeStockbitProfile"` ke halaman `https://stockbit.com/login`.
+   - Jika Chrome interaktif sudah berjalan, script membuka tab baru ke `https://stockbit.com/login` pada jendela Chrome tersebut.
+3. Login ke Stockbit secara manual (termasuk OTP/2FA bila diminta). Sesi login tersimpan permanen di folder profil `C:\ChromeStockbitProfile`.
+4. **Biarkan jendela Chrome tersebut tetap terbuka.** Saat runner (`npm run stream:orderbook`, `npm run capture:broksum`, `npm run capture:orderbook`) atau endpoint API dijalankan, backend akan membuka tab sementara di Chrome tersebut, mengeksekusi tugas, menutup tab sementara, lalu memutus koneksi (`disconnect`) tanpa menutup jendela Chrome Anda.
 
 ---
 
@@ -779,7 +769,7 @@ Detail snapshot Orderbook dan Broker Summary lengkap suatu sesi.
 
 - **`GET /health`:** Mengecek status server Express (`status: "OK"`).
 - **`GET /db-check`:** Menguji koneksi pool MySQL (`SELECT NOW(), DATABASE()`).
-- **`POST /auth/save-session` (atau `GET /auth/save-session`, `POST /auth/login`):** Membuka sesi login interaktif untuk memperbarui `cookies.json`.
+- **`POST /auth/login` (atau `POST /auth/open-browser`, `POST/GET /auth/save-session`):** Meluncurkan Google Chrome web interaktif (atau membuka tab login baru bila sudah aktif) ke `https://stockbit.com/login`.
 
 ---
 
@@ -882,7 +872,7 @@ cd backend
 npm test
 ```
 
-- Mencakup **109 test** (31 suite di `tests/Unit/` dan `tests/Feature/`), termasuk pengujian konfigurasi dinamis (`CaptureConfigTest.test.js`), parser angka/tanggal, jadwal bursa BEI, OTP/auth cookies guard, worker pool paralel, validasi staging/broksum, `EventEmitter` + micro-throttle (`OrderbookLiveEventsTest.test.js`), serta streaming SSE & cleanup listener (`OrderbookLiveSseApiTest.test.js`).
+- Mencakup unit test dan feature test di `tests/Unit/` dan `tests/Feature/`, termasuk pengujian konfigurasi dinamis (`CaptureConfigTest.test.js`), parser angka/tanggal, jadwal bursa BEI, auth & Chrome interaktif guard (`AuthSessionTest.test.js`, `BrowserServiceTest.test.js`), worker pool paralel, validasi staging/broksum, trading service, `EventEmitter` + micro-throttle (`OrderbookLiveEventsTest.test.js`), serta streaming SSE & cleanup listener (`OrderbookLiveSseApiTest.test.js`).
 - Unit test dan sebagian besar feature test berjalan mandiri dengan dependency injection / mock, sedangkan 3 test integrasi MySQL di `StagingAndBroksumApiTest.test.js` dan `OrderbookStagingModelTest.test.js` memerlukan layanan MySQL aktif pada host/port yang terkonfigurasi di `.env`.
 
 ---
@@ -891,9 +881,9 @@ npm test
 
 - **Status `AFTER_HOURS` di luar jam bursa:**
   Perilaku normal jika pengujian dilakukan di luar jam 10:00–17:15 WITA atau pada hari Sabtu/Minggu.
-- **Sesi Kedaluwarsa / Redirect ke `/login` (HTTP 401):**
-  - Jika memakai mode `CHROME_BROWSER_URL`, pastikan Chrome masih berjalan dengan `--remote-debugging-port=9222` dan akun Stockbit dalam keadaan login di jendela tersebut.
-  - Jika memakai mode `cookies.json`, perbarui file dengan export JSON array polos (termasuk cookie `HttpOnly` dan subdomain `api.stockbit.com`), bukan `document.cookie` atau export terenkripsi.
+- **Sesi Kedaluwarsa / Redirect ke `/login` (HTTP 401) atau Gagal Connect Chrome:**
+  - Jalankan `npm run login` di folder `backend/` (atau panggil `POST /api/auth/login`) untuk membuka jendela Google Chrome interaktif ke `https://stockbit.com/login`.
+  - Pastikan Anda sudah login Stockbit di jendela Chrome tersebut dan tidak menutup jendela Chrome selama proses capture/stream/trading berjalan.
 - **Koneksi Frontend Terblokir CORS:**
   Pastikan origin Vite frontend Anda (default `http://localhost:5173`) terdaftar pada variabel `CORS_ORIGINS` di `backend/.env`.
 - **Port Conflict (EADDRINUSE: 5000):**

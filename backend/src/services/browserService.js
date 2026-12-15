@@ -1,4 +1,5 @@
 import fsSync from 'fs';
+import os from 'os';
 import path from 'path';
 import { performance } from 'perf_hooks';
 import puppeteer from 'puppeteer';
@@ -148,60 +149,82 @@ export function buildBrowserArgs(extraArgs = []) {
   return [...platformArgs, ...extraArgs];
 }
 
+export const DEFAULT_CHROME_BROWSER_URL = 'http://127.0.0.1:9222';
+export const DEFAULT_CHROME_USER_DATA_DIR =
+  process.platform === 'win32'
+    ? 'C:\\ChromeStockbitProfile'
+    : path.join(os.homedir(), '.chrome-stockbit-profile');
+
 /**
- * Membaca URL remote debugging Chrome dari environment (misal: http://127.0.0.1:9222).
+ * Membaca direktori profil user Chrome interaktif dari environment.
+ *
+ * @param {Record<string, string|undefined>} [env=process.env]
+ * @returns {string}
+ */
+export function getChromeUserDataDir(env = process.env) {
+  const raw = env?.CHROME_USER_DATA_DIR;
+  return (typeof raw === 'string' ? raw.trim() : '') || DEFAULT_CHROME_USER_DATA_DIR;
+}
+
+/**
+ * Mengurai nomor port remote debugging dari URL Chrome (default 9222).
+ *
+ * @param {string} [browserUrl=DEFAULT_CHROME_BROWSER_URL]
+ * @returns {number}
+ */
+export function parseDebugPortFromUrl(browserUrl = DEFAULT_CHROME_BROWSER_URL) {
+  try {
+    const parsed = new URL(String(browserUrl || DEFAULT_CHROME_BROWSER_URL).trim());
+    const portNum = Number(parsed.port);
+    if (Number.isInteger(portNum) && portNum > 0 && portNum <= 65535) {
+      return portNum;
+    }
+  } catch {
+    // Abaikan jika format URL tidak valid
+  }
+  return 9222;
+}
+
+/**
+ * Membaca URL remote debugging Chrome dari environment (default: http://127.0.0.1:9222).
  *
  * @param {Record<string, string|undefined>} [env=process.env]
  * @returns {string}
  */
 export function getBrowserConnectUrl(env = process.env) {
   const raw = env?.CHROME_BROWSER_URL;
-  return typeof raw === 'string' ? raw.trim() : '';
+  return (typeof raw === 'string' ? raw.trim() : '') || DEFAULT_CHROME_BROWSER_URL;
 }
 
 /**
- * Membuka sesi browser dengan cara terhubung ke Chrome aktif (jika CHROME_BROWSER_URL diset)
- * atau meluncurkan instance Chromium/Chrome baru.
+ * Membuka sesi browser dengan terhubung ke Chrome interaktif aktif via remote debugging.
  *
  * @param {Object} [options={}]
- * @param {boolean} [options.headless=true]
- * @param {Array<string>} [options.extraArgs=[]]
- * @param {string} [options.executablePath]
  * @param {string} [options.browserURL]
  * @param {import('puppeteer')} [options.puppeteerClient=puppeteer]
  * @returns {Promise<{browser: import('puppeteer').Browser, isConnected: boolean}>}
  */
 export async function openBrowserSession({
-  headless = true,
-  extraArgs = [],
-  executablePath,
   browserURL = getBrowserConnectUrl(),
   puppeteerClient = puppeteer,
 } = {}) {
-  const targetUrl = typeof browserURL === 'string' ? browserURL.trim() : '';
-  if (targetUrl) {
-    console.log(`🔗 Menghubungkan ke Chrome aktif via remote debugging: ${targetUrl}`);
-    const connectOptions =
-      targetUrl.startsWith('ws://') || targetUrl.startsWith('wss://')
-        ? { browserWSEndpoint: targetUrl, defaultViewport: null }
-        : { browserURL: targetUrl, defaultViewport: null };
+  const targetUrl =
+    (typeof browserURL === 'string' && browserURL.trim()) ? browserURL.trim() : DEFAULT_CHROME_BROWSER_URL;
 
-    try {
-      const browser = await puppeteerClient.connect(connectOptions);
-      return { browser, isConnected: true };
-    } catch (err) {
-      throw new Error(
-        `Gagal terhubung ke Chrome remote debugging (${targetUrl}): ${err.message}. Pastikan Chrome dijalankan dengan --remote-debugging-port=9222 dan --user-data-dir.`
-      );
-    }
+  console.log(`🔗 Menghubungkan ke Chrome interaktif via remote debugging: ${targetUrl}`);
+  const connectOptions =
+    targetUrl.startsWith('ws://') || targetUrl.startsWith('wss://')
+      ? { browserWSEndpoint: targetUrl, defaultViewport: null }
+      : { browserURL: targetUrl, defaultViewport: null };
+
+  try {
+    const browser = await puppeteerClient.connect(connectOptions);
+    return { browser, isConnected: true };
+  } catch (err) {
+    throw new Error(
+      `Gagal terhubung ke Chrome remote debugging (${targetUrl}): ${err.message}. Jalankan 'npm run login' di backend (atau buka Chrome dengan --remote-debugging-port=9222 --user-data-dir="${getChromeUserDataDir()}") lalu login ke Stockbit.`
+    );
   }
-
-  const browser = await puppeteerClient.launch({
-    headless: headless ? 'new' : false,
-    executablePath: executablePath || undefined,
-    args: buildBrowserArgs(extraArgs),
-  });
-  return { browser, isConnected: false };
 }
 
 /**
@@ -328,7 +351,6 @@ export function formatParallelBatchLog({
  * @param {string|null} [options.startedAt]
  * @param {boolean} [options.logSummary=true]
  * @param {boolean} [options.suppressPerSymbolLog=false]
- * @param {(page: import('puppeteer').Page) => Promise<any>} [options.applyCookiesFn]
  * @param {Function} [options.setupPageFn=setupScraperPage]
  * @param {(ctx: {page: import('puppeteer').Page, symbol: string, workerId: number, index: number, total: number}) => Promise<any>} options.processSymbol
  * @returns {Promise<Object>}
@@ -347,7 +369,6 @@ export async function runParallelTabWorkerPool({
   startedAt = null,
   logSummary = true,
   suppressPerSymbolLog = false,
-  applyCookiesFn = null,
   setupPageFn = setupScraperPage,
   processSymbol,
 }) {
@@ -394,10 +415,6 @@ export async function runParallelTabWorkerPool({
         blockHeavyResources,
       });
       workerPages.push(page);
-
-      if (!isConnected && typeof applyCookiesFn === 'function') {
-        await applyCookiesFn(page);
-      }
     } catch (initErr) {
       if (isSessionAuthError(initErr)) {
         initErr.isAuthError = true;

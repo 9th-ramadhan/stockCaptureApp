@@ -12,7 +12,7 @@ import {
   handleCaptureSymbol,
   handleGetSessions,
   handleGetSessionDetail,
-  handleSaveLoginSession,
+  handleOpenInteractiveLogin,
 } from '../controllers/stockController.js';
 
 const router = Router();
@@ -69,11 +69,12 @@ router.get('/sessions', handleGetSessions);
 router.get('/sessions/:id', handleGetSessionDetail);
 
 // ============================================================================
-// 5. ENDPOINT MANAJEMEN AUTENTIKASI / SESI
+// 5. ENDPOINT MANAJEMEN AUTENTIKASI / SESI WEB INTERAKTIF (CHROME)
 // ============================================================================
-// Buka browser untuk login manual dan simpan/perbarui cookies.json secara instan
-router.post('/auth/save-session', handleSaveLoginSession);
-router.get('/auth/save-session', handleSaveLoginSession);
-router.post('/auth/login', handleSaveLoginSession);
+// Meluncurkan atau membuka tab login Stockbit pada Chrome web interaktif
+router.post('/auth/login', handleOpenInteractiveLogin);
+router.post('/auth/open-browser', handleOpenInteractiveLogin);
+router.post('/auth/save-session', handleOpenInteractiveLogin);
+router.get('/auth/save-session', handleOpenInteractiveLogin);
 
 export default router;

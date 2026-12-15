@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_SCRAPER_USER_AGENT,
+  DEFAULT_CHROME_BROWSER_URL,
   resolveConcurrencyLimit,
   getMaxConcurrentTabs,
   getMaxStreamSymbols,
@@ -15,9 +16,9 @@ import {
 
 describe('BrowserServiceTest (Unit)', () => {
   describe('getBrowserConnectUrl()', () => {
-    it('harus mengembalikan string kosong jika CHROME_BROWSER_URL tidak diset', () => {
-      assert.strictEqual(getBrowserConnectUrl({}), '');
-      assert.strictEqual(getBrowserConnectUrl({ CHROME_BROWSER_URL: '   ' }), '');
+    it('harus mengembalikan DEFAULT_CHROME_BROWSER_URL jika CHROME_BROWSER_URL tidak diset atau kosong', () => {
+      assert.strictEqual(getBrowserConnectUrl({}), DEFAULT_CHROME_BROWSER_URL);
+      assert.strictEqual(getBrowserConnectUrl({ CHROME_BROWSER_URL: '   ' }), DEFAULT_CHROME_BROWSER_URL);
     });
 
     it('harus men-trim nilai CHROME_BROWSER_URL', () => {
@@ -94,35 +95,36 @@ describe('BrowserServiceTest (Unit)', () => {
         (err) => {
           assert.match(err.message, /remote debugging/i);
           assert.match(err.message, /--remote-debugging-port=9222/);
+          assert.match(err.message, /npm run login/i);
           assert.match(err.message, /ECONNREFUSED/);
           return true;
         }
       );
     });
 
-    it('harus memanggil puppeteer.launch saat browserURL kosong', async () => {
-      let launchArgs = null;
-      const fakeBrowser = { close: async () => {} };
+    it('harus tetap terhubung ke DEFAULT_CHROME_BROWSER_URL via puppeteer.connect saat browserURL kosong', async () => {
+      let connectArgs = null;
+      const fakeBrowser = { disconnect() {} };
 
       const result = await openBrowserSession({
-        headless: true,
-        extraArgs: ['--window-size=1920,1080'],
         browserURL: '',
         puppeteerClient: {
-          connect: async () => {
-            throw new Error('connect tidak boleh dipanggil');
-          },
-          launch: async (opts) => {
-            launchArgs = opts;
+          connect: async (opts) => {
+            connectArgs = opts;
             return fakeBrowser;
+          },
+          launch: async () => {
+            throw new Error('launch tidak boleh dipanggil pada mode Chrome interaktif');
           },
         },
       });
 
-      assert.strictEqual(launchArgs.headless, 'new');
-      assert.ok(launchArgs.args.includes('--window-size=1920,1080'));
+      assert.deepStrictEqual(connectArgs, {
+        browserURL: DEFAULT_CHROME_BROWSER_URL,
+        defaultViewport: null,
+      });
       assert.strictEqual(result.browser, fakeBrowser);
-      assert.strictEqual(result.isConnected, false);
+      assert.strictEqual(result.isConnected, true);
     });
   });
 

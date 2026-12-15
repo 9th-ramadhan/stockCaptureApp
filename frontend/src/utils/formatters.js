@@ -125,7 +125,7 @@ export function parseSymbolsInput(raw) {
 }
 
 /**
- * Menormalkan error Axios/Fetch menjadi objek error terstruktur termasuk deteksi 401 cookies kedaluwarsa
+ * Menormalkan error Axios/Fetch menjadi objek error terstruktur termasuk deteksi 401 sesi Chrome belum login
  */
 export function extractApiError(err) {
   const status = err?.response?.status ?? null;
@@ -137,7 +137,7 @@ export function extractApiError(err) {
     status,
     isAuthError,
     message: isAuthError
-      ? `Sesi Stockbit (cookies.json) kedaluwarsa atau belum login (HTTP 401). Jalankan 'npm run login' di backend atau perbarui sesi melalui Chrome/POST /api/auth/save-session. Detail: ${backendMsg}`
+      ? `Sesi Stockbit di Google Chrome interaktif kedaluwarsa atau belum login (HTTP 401). Jalankan 'npm run login' di backend atau login ulang di jendela Chrome Stockbit (atau panggil POST /api/auth/login). Detail: ${backendMsg}`
       : data?.message && data?.error && data.message !== data.error
         ? `${data.message}: ${data.error}`
         : backendMsg,

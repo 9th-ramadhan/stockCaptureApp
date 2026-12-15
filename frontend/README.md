@@ -34,7 +34,7 @@ frontend/
 └── src/
     ├── components/
     │   ├── BrokerSummaryTab.jsx  # Tab 2: Trigger & detail Broker Summary
-    │   ├── ErrorBanner.jsx       # Banner error terpusat + deteksi HTTP 401 cookies/sesi
+    │   ├── ErrorBanner.jsx       # Banner error terpusat + deteksi HTTP 401 sesi Chrome interaktif
     │   ├── LiveOrderbookTab.jsx  # Tab 1: Kontrol stream, status bar & grid 10-level
     │   ├── OrderbookCard.jsx     # Kartu Orderbook 10 level (React.memo + flash singkat)
     │   └── OrderbookHistoryTab.jsx # Tab 3: Ringkasan ETL sesi & riwayat snapshot
@@ -105,7 +105,7 @@ VITE_API_BASE_URL=http://localhost:5000/api
 
 ## 🔐 Penanganan Error & Sesi Kedaluwarsa (`401`)
 
-Komponen [`ErrorBanner.jsx`](file:///d:/UserData/user/Code/stockCaptureApp/frontend/src/components/ErrorBanner.jsx) dan helper `extractApiError` otomatis mendeteksi HTTP `401` (`requiresLogin: true`) dari backend dan menampilkan instruksi untuk memperbarui sesi Chrome/cookies Stockbit (`npm run login` atau `POST /api/auth/save-session`).
+Komponen [`ErrorBanner.jsx`](file:///d:/UserData/user/Code/stockCaptureApp/frontend/src/components/ErrorBanner.jsx) dan helper `extractApiError` otomatis mendeteksi HTTP `401` (`requiresLogin: true`) dari backend dan menampilkan instruksi untuk membuka atau login ulang di Google Chrome interaktif Stockbit (`npm run login` atau `POST /api/auth/login`).
 
 ---
 

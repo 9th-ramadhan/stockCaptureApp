@@ -2,7 +2,7 @@ import { performance } from 'perf_hooks';
 import { saveStockCapture } from '../models/stockModel.js';
 import { parseAbbreviatedNumber, parseTradeDate, randomDelay, isValidSqlDate } from '../utils/formatters.js';
 import { validateAndResolveDateRange, getWitaDateString } from '../utils/marketScheduleHelper.js';
-import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
+import { ensurePageAuthenticated, isAuthFlowUrl } from './authSessionService.js';
 import {
   openBrowserSession,
   setupScraperPage,
@@ -707,7 +707,7 @@ export async function extractBrokerSummaryOnly(
       timeout: 30000,
     });
 
-    // Jika terdeteksi dialihkan ke form login / OTP (cookies kedaluwarsa)
+    // Jika terdeteksi dialihkan ke form login / OTP
     if (isAuthFlowUrl(page.url())) {
       await ensurePageAuthenticated(page, url);
     }
@@ -825,7 +825,6 @@ export async function captureBrokerSummaryOnly(
     openBrowserSessionFn = openBrowserSession,
     closeBrowserSessionFn = closeBrowserSession,
     setupScraperPageFn = setupScraperPage,
-    applyCookiesFn = applyCookies,
     getWatchlistSymbolsFn = getWatchlistSymbols,
     extractBrokerSummaryFn = extractBrokerSummaryOnly,
     openSymbolPageForBroksumFn = openSymbolPageForBroksum,
@@ -901,10 +900,6 @@ export async function captureBrokerSummaryOnly(
         blockHeavyResources: true,
       });
       try {
-        const hasCookies = isConnected ? true : await applyCookiesFn(initPage);
-        if (!hasCookies) {
-          throw new Error('Sesi cookies.json diperlukan untuk membaca watchlist Stockbit.');
-        }
         targetSymbols = await getWatchlistSymbolsFn(initPage);
       } finally {
         await closePagesCleanly([initPage]);
@@ -932,7 +927,6 @@ export async function captureBrokerSummaryOnly(
         batchStartTime,
         startedAt,
         logSummary: false,
-        applyCookiesFn,
         setupPageFn: setupScraperPageFn,
         processSymbol: async ({ page, symbol }) => {
           const broksumData = await extractBrokerSummaryFn(page, symbol);
@@ -1042,7 +1036,6 @@ export async function captureBrokerSummaryOnly(
       startedAt,
       logSummary: false,
       suppressPerSymbolLog: true,
-      applyCookiesFn,
       setupPageFn: setupScraperPageFn,
       processSymbol: async ({ page, symbol, workerId }) => {
         const pageCtx = await openSymbolPageForBroksumFn(page, symbol);

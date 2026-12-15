@@ -6,8 +6,8 @@
  * yang mengagregasikan dan me-re-export seluruh sub-service Puppeteer & Scraper.
  *
  * Pemisahan Tanggung Jawab (Separation of Concerns):
- * 1. browserService.js            -> Deteksi binary Chromium & environment browser
- * 2. authCookieService.js         -> Manajemen cookies.json, auto-login modal, dan autentikasi
+ * 1. browserService.js            -> Koneksi Chrome interaktif (CDP) & Worker Pool paralel
+ * 2. authSessionService.js        -> Login web interaktif Chrome & penjaga sesi Stockbit
  * 3. brokerSummaryScraperService.js -> Scraper khusus Broker Summary (Mode 1 Batch Harian)
  * 4. orderbookScraperService.js   -> Scraper khusus antrean Orderbook (Snapshot/Fallback) & Watchlist
  * 5. orderbookStreamService.js    -> WebSocket CDP listener, State Machine, & Throttling (Mode 2)
@@ -50,6 +50,10 @@ export {
   enableHeavyResourceBlocking,
   isSessionAuthError,
   buildStaggeredDelays,
+  DEFAULT_CHROME_BROWSER_URL,
+  DEFAULT_CHROME_USER_DATA_DIR,
+  getChromeUserDataDir,
+  parseDebugPortFromUrl,
   findChromeExecutable,
   buildBrowserArgs,
   getBrowserConnectUrl,
@@ -62,21 +66,14 @@ export {
 } from './browserService.js';
 
 export {
-  DEFAULT_COOKIES_PATHS,
-  normalizeCookies,
-  loadCookies,
-  applyCookies,
+  DEFAULT_STOCKBIT_LOGIN_URL,
   isStockbitUrl,
   isAuthFlowUrl,
-  hasValidAuthenticatedCookies,
   hasVisibleLoginOrOtpPrompt,
-  inspectPageSessionState,
-  isPageSessionReady,
-  waitForLoginCompletion,
-  promptManualLoginAndRefreshCookies,
   ensurePageAuthenticated,
-  saveLoginSession,
-} from './authCookieService.js';
+  checkInteractiveChromeAvailable,
+  openInteractiveLoginSession,
+} from './authSessionService.js';
 
 // 3. Re-export Scraper Orderbook & Watchlist
 export {
@@ -155,7 +152,6 @@ export {
 
 // Internal imports untuk alur kerja legacy
 import { parseAbbreviatedNumber, randomDelay } from '../utils/formatters.js';
-import { applyCookies } from './authCookieService.js';
 import { openBrowserSession, setupScraperPage, closeBrowserSession } from './browserService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
 import { extractBrokerSummaryOnly } from './brokerSummaryScraperService.js';
@@ -224,12 +220,8 @@ export async function captureWatchlistWorkflow({
       viewport: { width: 1920, height: 1080 },
     });
 
-    const hasCookies = isConnected ? true : await applyCookies(page);
     let targetSymbols = symbols;
     if (!targetSymbols || targetSymbols.length === 0) {
-      if (!hasCookies) {
-        throw new Error('File cookies.json diperlukan untuk membaca watchlist.');
-      }
       targetSymbols = await getWatchlistSymbols(page);
     }
 
@@ -296,9 +288,6 @@ export async function captureSingleStock(stockCode, headless = true) {
       isConnected,
       viewport: { width: 1920, height: 1080 },
     });
-    if (!isConnected) {
-      await applyCookies(page);
-    }
     return await scrapeStockDetail(page, stockCode);
   } finally {
     if (browser) {

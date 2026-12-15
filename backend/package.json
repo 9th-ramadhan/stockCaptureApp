@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "login": "node src/scripts/saveLoginSession.js",
+    "login": "node src/scripts/openInteractiveLogin.js",
     "db:migrate": "node database/migrate.js",
     "db:backup": "node database/backup.js",
     "db:fresh": "node database/fresh.js",

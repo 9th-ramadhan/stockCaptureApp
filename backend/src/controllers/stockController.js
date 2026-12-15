@@ -1,7 +1,7 @@
 import {
   captureWatchlistWorkflow,
   captureSingleStock,
-  promptManualLoginAndRefreshCookies,
+  openInteractiveLoginSession,
   captureBrokerSummaryOnly,
   captureOrderbookSnapshotOnly,
   startRealtimeOrderbookStream,
@@ -396,21 +396,20 @@ export async function handleGetSessionDetail(req, res, next) {
 }
 
 /**
- * Controller: Menyimpan sesi login Stockbit secara interaktif
- * POST /api/auth/save-session
+ * Controller: Membuka halaman login Stockbit di Google Chrome web interaktif
+ * POST /api/auth/login (juga alias /api/auth/open-browser & /api/auth/save-session)
  */
-export async function handleSaveLoginSession(req, res, next) {
+export async function handleOpenInteractiveLogin(req, res, next) {
   try {
-    console.log('📥 Menerima permintaan POST /api/auth/save-session...');
-    const result = await promptManualLoginAndRefreshCookies();
+    console.log(`📥 Menerima permintaan ${req.method} ${req.originalUrl} (Chrome interaktif)...`);
+    const result = await openInteractiveLoginSession();
 
     return res.status(200).json({
       status: 'success',
-      message: 'Sesi login berhasil diperbarui dan disimpan ke cookies.json',
       ...result,
     });
   } catch (error) {
-    error.customMessage = 'Gagal melakukan login manual atau waktu tunggu habis';
+    error.customMessage = 'Gagal membuka Chrome web interaktif untuk login Stockbit';
     next(error);
   }
 }

@@ -13,7 +13,7 @@ import {
   buildStaggeredDelays,
   isSessionAuthError,
 } from './browserService.js';
-import { applyCookies, ensurePageAuthenticated, isAuthFlowUrl } from './authCookieService.js';
+import { ensurePageAuthenticated, isAuthFlowUrl } from './authSessionService.js';
 import { getWatchlistSymbols, extractOrderbookFromPage } from './orderbookScraperService.js';
 import { decodeStockbitBinaryFrame, mergeBidOfferLevels } from '../utils/stockbitProtoDecoder.js';
 import {
@@ -739,7 +739,6 @@ export async function startRealtimeOrderbookStream(
     openBrowserSessionFn = openBrowserSession,
     closeBrowserSessionFn = closeBrowserSession,
     setupScraperPageFn = setupScraperPage,
-    applyCookiesFn = applyCookies,
     getWatchlistSymbolsFn = getWatchlistSymbols,
     ensurePageAuthenticatedFn = ensurePageAuthenticated,
     staggerRangeMs = captureConfig.capture.staggerRangeMs,
@@ -799,10 +798,6 @@ export async function startRealtimeOrderbookStream(
         blockHeavyResources: true,
       });
       try {
-        const hasCookies = isConnected ? true : await applyCookiesFn(initPage);
-        if (!hasCookies) {
-          throw new Error('Sesi cookies.json diperlukan untuk membaca watchlist Stockbit.');
-        }
         targetSymbols = await getWatchlistSymbolsFn(initPage);
       } finally {
         await closePagesCleanly([initPage]);
@@ -850,10 +845,6 @@ export async function startRealtimeOrderbookStream(
             viewport: { width: 1440, height: 900 },
             blockHeavyResources: true,
           });
-
-          if (!isConnected) {
-            await applyCookiesFn(page);
-          }
 
           // Aktifkan Chrome DevTools Protocol Session independen per tab
           client = await page.createCDPSession();

@@ -21,7 +21,8 @@ export function errorHandler(err, req, res, next) {
   const isAuthError =
     err.isAuthError ||
     (typeof err.message === 'string' &&
-      (err.message.includes('cookies.json') ||
+      (err.message.includes('Chrome interaktif') ||
+        err.message.includes('remote debugging') ||
         err.message.includes('login') ||
         err.message.includes('Sesi') ||
         err.message.includes('autentikasi')));
@@ -30,7 +31,7 @@ export function errorHandler(err, req, res, next) {
 
   let defaultMessage = 'Terjadi kesalahan internal pada server';
   if (isAuthError) {
-    defaultMessage = 'Sesi akun Stockbit (cookies.json) diperlukan untuk mengakses fitur ini.';
+    defaultMessage = 'Sesi login Stockbit pada Google Chrome interaktif diperlukan untuk mengakses fitur ini.';
   }
 
   const message = err.customMessage || defaultMessage;

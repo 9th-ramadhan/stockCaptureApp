@@ -18,13 +18,13 @@ describe('ErrorHandlerMiddlewareTest (Feature)', () => {
       },
     };
 
-    const authError = new Error('File cookies.json tidak ditemukan atau sesi kedaluwarsa');
+    const authError = new Error('Sesi login Stockbit di Chrome interaktif kedaluwarsa atau belum terautentikasi');
     errorHandler(authError, { method: 'POST', originalUrl: '/api/capture/orderbook' }, mockRes, () => {});
 
     assert.strictEqual(statusCode, 401);
     assert.strictEqual(jsonResponse.status, 'error');
     assert.strictEqual(jsonResponse.requiresLogin, true);
-    assert.ok(jsonResponse.message.includes('cookies.json') || jsonResponse.message.includes('Sesi'));
+    assert.ok(jsonResponse.message.includes('Chrome') || jsonResponse.message.includes('Sesi'));
   });
 
   it('harus menangani error umum dengan respons HTTP 500 dan mempertahankan customMessage', () => {

@@ -77,7 +77,7 @@ npm run build
 | Script | Perintah | Fungsi |
 |---|---|---|
 | Server Produksi / Dev | `npm start` / `npm run dev` | Menjalankan server REST API & SSE Express (`--watch` pada `dev`) |
-| Autentikasi | `npm run login` | Login Stockbit interaktif dan simpan sesi ke `cookies.json` |
+| Autentikasi | `npm run login` | Membuka Google Chrome web interaktif (profil persisten) ke halaman login Stockbit |
 | Migrasi & Backup DB | `npm run db:migrate` / `npm run db:backup` | Membuat/memigrasi skema tabel atau ekspor SQL dump ke `database/backups/` |
 | Reset Bersih DB | `npm run db:fresh` | Backup SQL otomatis lalu `DROP` & migrasi ulang database (tambahkan `-- --skip-backup` untuk lewati backup) |
 | Streaming & Snapshot | `npm run stream:orderbook` / `npm run capture:orderbook` | Streaming Orderbook CDP WebSocket atau snapshot *on-demand* |
@@ -95,5 +95,5 @@ npm run build
 
 ## 📖 Dokumentasi Lengkap
 
-- 👉 **[Dokumentasi Backend (`backend/README.md`)](./backend/README.md)** — Daftar script siap pakai, konfigurasi `.env` & dinamis (`src/config/captureConfig.js`), skema database, autentikasi Chrome/cookies, spesifikasi REST API & SSE, Windows Task Scheduler, dan pengujian.
+- 👉 **[Dokumentasi Backend (`backend/README.md`)](./backend/README.md)** — Daftar script siap pakai, konfigurasi `.env` & dinamis (`src/config/captureConfig.js`), skema database, autentikasi Chrome web interaktif, spesifikasi REST API & SSE, Windows Task Scheduler, dan pengujian.
 - 👉 **[Dokumentasi Frontend (`frontend/README.md`)](./frontend/README.md)** — Konfigurasi `VITE_API_BASE_URL`, arsitektur SSE `EventSource`, dan panduan 3 tab monitoring.
