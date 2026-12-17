@@ -75,8 +75,8 @@ cp .env.example .env
 # Edit .env untuk mengisi MYSQL_ROOT_PASSWORD dan DB_PASSWORD
 docker compose up -d --build
 ```
-- **Frontend Monitor:** `http://localhost:3000`
-- **Backend API & SSE:** `http://localhost:5000/api`
+- **Frontend Monitor:** `http://127.0.0.1:3000` *(default bind loopback `127.0.0.1`; pasang di belakang reverse proxy HTTPS + Auth pada VPS publik, atau ubah `FRONTEND_BIND_HOST=0.0.0.0` untuk akses LAN/VirtualBox)*
+- **Backend API & SSE:** `http://127.0.0.1:5000/api` *(default bind loopback `127.0.0.1`)*
 - **MySQL Host Port:** `127.0.0.1:3307` (dipetakan ke `3306` di container agar tidak bentrok dengan MySQL/Laragon lokal)
 - **Browser Interaktif (noVNC):** `http://127.0.0.1:6080`
   - *VPS Linux publik:* biarkan `NOVNC_BIND_HOST=127.0.0.1` lalu buka melalui SSH tunnel `ssh -L 6080:127.0.0.1:6080 user@server`.

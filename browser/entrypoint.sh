@@ -25,10 +25,14 @@ done
 fluxbox >/dev/null 2>&1 &
 FLUXBOX_PID=$!
 
+VNC_PASS_FILE="/tmp/x11vnc.pass"
 VNC_AUTH_ARGS=(-nopw)
 if [ -n "${VNC_PASSWORD:-}" ]; then
-  VNC_AUTH_ARGS=(-passwd "$VNC_PASSWORD")
+  printf "%s\n%s\ny\n" "$VNC_PASSWORD" "$VNC_PASSWORD" | x11vnc -storepasswd "$VNC_PASS_FILE" >/dev/null 2>&1
+  chmod 600 "$VNC_PASS_FILE"
+  VNC_AUTH_ARGS=(-rfbauth "$VNC_PASS_FILE")
 fi
+unset VNC_PASSWORD
 
 x11vnc -display "$DISPLAY" -forever -shared -rfbport 5900 -listen 127.0.0.1 "${VNC_AUTH_ARGS[@]}" -quiet &
 X11VNC_PID=$!
@@ -57,6 +61,7 @@ CHROME_PID=$!
 
 cleanup() {
   kill -TERM "$CHROME_PID" "$NGINX_PID" "$WEBSOCKIFY_PID" "$X11VNC_PID" "$FLUXBOX_PID" "$XVFB_PID" 2>/dev/null || true
+  rm -f "$VNC_PASS_FILE"
   wait "$CHROME_PID" 2>/dev/null || true
 }
 trap cleanup TERM INT

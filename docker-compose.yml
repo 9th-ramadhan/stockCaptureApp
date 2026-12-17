@@ -20,7 +20,7 @@ services:
       - ./backend/database/05_trade_order_sync.sql:/docker-entrypoint-initdb.d/05_trade_order_sync.sql:ro
       - ./docker/mysql/99-grants.sh:/docker-entrypoint-initdb.d/99_grants.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u\"$$MYSQL_USER\" -p\"$$MYSQL_PASSWORD\" --silent"]
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysqladmin ping -h 127.0.0.1 -u\"$$MYSQL_USER\" --silent"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -59,7 +59,7 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "${BACKEND_PORT:-5000}:5000"
+      - "${BACKEND_BIND_HOST:-127.0.0.1}:${BACKEND_PORT:-5000}:5000"
     environment:
       PORT: 5000
       DB_HOST: ${DB_HOST:-db}
@@ -95,7 +95,7 @@ services:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api}
     restart: unless-stopped
     ports:
-      - "${FRONTEND_PORT:-3000}:80"
+      - "${FRONTEND_BIND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3000}:80"
     depends_on:
       backend:
         condition: service_healthy
