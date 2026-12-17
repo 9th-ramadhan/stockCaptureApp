@@ -63,6 +63,51 @@ npm run dev
 ```
 Dashboard monitoring berjalan di `http://localhost:5173`.
 
+---
+
+## 🐳 Menjalankan via Docker Compose (Server Linux / VirtualBox VM / WSL2)
+
+Stack Docker bersifat *self-contained* berbasis Linux (`db`, `browser`, `backend`, `frontend`) sehingga berjalan identik di **Server Native Linux**, **VM Oracle VirtualBox**, maupun **WSL2**.
+
+### 1. Jalankan Seluruh Layanan
+```bash
+cp .env.example .env
+# Edit .env untuk mengisi MYSQL_ROOT_PASSWORD dan DB_PASSWORD
+docker compose up -d --build
+```
+- **Frontend Monitor:** `http://localhost:3000`
+- **Backend API & SSE:** `http://localhost:5000/api`
+- **MySQL Host Port:** `127.0.0.1:3307` (dipetakan ke `3306` di container agar tidak bentrok dengan MySQL/Laragon lokal)
+- **Browser Interaktif (noVNC):** `http://127.0.0.1:6080`
+  - *VPS Linux publik:* biarkan `NOVNC_BIND_HOST=127.0.0.1` lalu buka melalui SSH tunnel `ssh -L 6080:127.0.0.1:6080 user@server`.
+  - *VirtualBox VM (akses dari host):* gunakan port forwarding VirtualBox ke `6080` atau set `NOVNC_BIND_HOST=0.0.0.0` (disarankan mengisi `VNC_PASSWORD`).
+
+### 2. Login Stockbit di Container Browser
+1. Buka `http://localhost:6080` di browser Anda untuk melihat jendela Chromium container (otomatis membuka `https://stockbit.com`), atau jalankan:
+   ```bash
+   docker compose exec backend npm run login
+   ```
+2. Login ke akun Stockbit Anda (termasuk OTP/2FA jika diminta). Profil Chromium disimpan permanen di volume `chrome_profile`.
+
+### 3. Menjalankan Script Backend & Mode Hot-Reload
+```bash
+# Jalankan unit & feature test di dalam container
+docker compose exec backend npm test
+
+# Backup, migrasi, & reset database
+docker compose exec backend npm run db:backup
+docker compose exec backend npm run db:migrate
+docker compose exec backend npm run db:fresh
+
+# Jalankan runner capture & streaming
+docker compose exec backend npm run stream:orderbook
+docker compose exec backend npm run capture:orderbook
+docker compose exec backend npm run capture:broksum
+
+# Mode development hot-reload backend (watch src/)
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+```
+
 ### 3. Verifikasi & Pengujian
 ```powershell
 # Unit & Feature test backend (149 test / 45 suite; pastikan MySQL aktif untuk test integrasi DB)

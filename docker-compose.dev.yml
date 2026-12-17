@@ -1,0 +1,8 @@
+services:
+  backend:
+    volumes:
+      - ./backend/src:/app/src
+      - ./backend/tests:/app/tests
+      - ./backend/logs:/app/logs
+      - ./backend/database/backups:/app/database/backups
+    command: ["npm", "run", "dev"]

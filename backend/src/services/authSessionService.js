@@ -5,7 +5,9 @@ import {
   findChromeExecutable,
   getBrowserConnectUrl,
   getChromeUserDataDir,
+  isLoopbackHost,
   parseDebugPortFromUrl,
+  resolveRemoteBrowserWSEndpoint,
 } from './browserService.js';
 
 export const DEFAULT_STOCKBIT_LOGIN_URL = 'https://stockbit.com/login';
@@ -224,10 +226,15 @@ export async function openInteractiveLoginSession({
 
     if (status.available) {
       console.log(`🔗 Chrome interaktif sudah aktif di ${browserURL}. Membuka tab login Stockbit...`);
-      const connectOptions =
-        browserURL.startsWith('ws://') || browserURL.startsWith('wss://')
-          ? { browserWSEndpoint: browserURL, defaultViewport: null }
+      let connectOptions;
+      if (browserURL.startsWith('ws://') || browserURL.startsWith('wss://')) {
+        connectOptions = { browserWSEndpoint: browserURL, defaultViewport: null };
+      } else {
+        const wsEndpoint = await resolveRemoteBrowserWSEndpoint(browserURL, fetchFn);
+        connectOptions = wsEndpoint
+          ? { browserWSEndpoint: wsEndpoint, defaultViewport: null }
           : { browserURL, defaultViewport: null };
+      }
 
       const browser = await puppeteerClient.connect(connectOptions);
       try {
@@ -251,6 +258,20 @@ export async function openInteractiveLoginSession({
         message:
           'Tab login Stockbit berhasil dibuka di jendela Google Chrome interaktif yang sedang aktif. Silakan selesaikan login (termasuk OTP jika diminta) dan biarkan Chrome tetap terbuka.',
       };
+    }
+
+    let isRemoteTarget = false;
+    try {
+      const parsedTarget = new URL(browserURL);
+      isRemoteTarget = !isLoopbackHost(parsedTarget.hostname);
+    } catch {
+      isRemoteTarget = false;
+    }
+
+    if (isRemoteTarget) {
+      throw new Error(
+        `Browser remote interaktif di ${browserURL} belum dapat dijangkau. Pastikan service 'browser' aktif ('docker compose ps') lalu buka antarmuka noVNC di http://localhost:6080 untuk login Stockbit.`
+      );
     }
 
     const chromeBin = executablePath || findChromeExecutable();
