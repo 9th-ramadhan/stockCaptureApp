@@ -167,7 +167,9 @@ backend/
 ├── tests/
 │   ├── Feature/                         # Feature test API Express, error handler & SSE
 │   └── Unit/                            # Unit test parser, schedule, auth, worker pool & events
+├── .dockerignore                      # Pengecualian build context Docker backend
 ├── .env.example                         # Template konfigurasi environment
+├── Dockerfile                           # Image produksi Node.js 26.13.1 + mysql/mysqldump client
 ├── package.json                         # Dependensi dan npm scripts
 ├── run_orderbook_stream.bat             # Wrapper batch Orderbook Task Scheduler
 ├── run_broksum_task.bat                 # Wrapper batch Broker Summary Task Scheduler
@@ -178,7 +180,7 @@ backend/
 
 ## 💻 Prasyarat Sistem
 
-- **Node.js**: Versi `18.x`, `20.x`, atau `22.x+`
+- **Node.js**: Versi `18.x`, `20.x`, `22.x`, atau `26.x+` *(image Docker backend menggunakan `26.13.1`)*
 - **Database**: MySQL Server 8.0+ atau MariaDB 10.4+
 - **Browser**: Google Chrome atau browser Chromium asli sistem
 - **OS**: Windows 10/11 (mendukung batch Task Scheduler) / Linux / macOS
@@ -453,7 +455,8 @@ CREATE TABLE trade_orders (
 Stockbit mewajibkan sesi login aktif untuk mengakses data Watchlist, Orderbook real-time, Broker Summary, dan Trading. Aplikasi ini menggunakan **Google Chrome asli dengan profil persisten (`CHROME_USER_DATA_DIR`) dan Remote Debugging (`CHROME_BROWSER_URL`)** — tanpa mengekspor/mengelola file cookie manual karena seluruh token `HttpOnly`, subdomain (`api.stockbit.com`, `wss-*.stockbit.com`), dan *refresh token* dikelola langsung oleh Chrome.
 
 > [!NOTE]
-> **Fallback auto-relogin saat scraping dinonaktifkan:** Jika sesi Chrome ter-logout atau kedaluwarsa, proses scraping/trading tidak memunculkan modal login otomatis di tengah job dan langsung mengembalikan error autentikasi (`401`).
+> - **Fallback auto-relogin saat scraping dinonaktifkan:** Jika sesi Chrome ter-logout atau kedaluwarsa, proses scraping/trading tidak memunculkan modal login otomatis di tengah job dan langsung mengembalikan error autentikasi (`401`).
+> - **Dukungan CDP Remote Container:** Jika `CHROME_BROWSER_URL` menunjuk ke host non-loopback (misalnya `http://browser:9222` pada Docker Compose), backend otomatis membaca `/json/version` dan me-rewrite `webSocketDebuggerUrl` agar Puppeteer terhubung mulus lintas container.
 
 ### Cara Menjalankan Login Web Interaktif
 
@@ -917,7 +920,7 @@ cd backend
 npm test
 ```
 
-- Mencakup **149 test** (45 suite di `tests/Unit/` dan `tests/Feature/`), termasuk pengujian konfigurasi dinamis (`CaptureConfigTest.test.js`), parser angka/tanggal, jadwal bursa BEI, auth & Chrome interaktif guard (`AuthSessionTest.test.js`, `BrowserServiceTest.test.js`), worker pool paralel, validasi staging/broksum, trading & sinkronisasi order (`StockbitTradeServiceTest.test.js`, `TradeOrderSyncTest.test.js`, `TradeApiTest.test.js`), `EventEmitter` + micro-throttle (`OrderbookLiveEventsTest.test.js`), serta streaming SSE & cleanup listener (`OrderbookLiveSseApiTest.test.js`).
+- Mencakup **152 test** (45 suite di `tests/Unit/` dan `tests/Feature/`), termasuk pengujian konfigurasi dinamis (`CaptureConfigTest.test.js`), parser angka/tanggal, jadwal bursa BEI, auth & Chrome interaktif guard (`AuthSessionTest.test.js`, `BrowserServiceTest.test.js`), worker pool paralel, validasi staging/broksum, trading & sinkronisasi order (`StockbitTradeServiceTest.test.js`, `TradeOrderSyncTest.test.js`, `TradeApiTest.test.js`), `EventEmitter` + micro-throttle (`OrderbookLiveEventsTest.test.js`), serta streaming SSE & cleanup listener (`OrderbookLiveSseApiTest.test.js`).
 - Unit test dan sebagian besar feature test berjalan mandiri dengan dependency injection / mock, sedangkan test integrasi MySQL di `StagingAndBroksumApiTest.test.js`, `OrderbookStagingModelTest.test.js`, dan sebagian `TradeApiTest.test.js` (`GET /api/trade/history`) memerlukan layanan MySQL aktif pada host/port yang terkonfigurasi di `.env`.
 
 ---

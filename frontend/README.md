@@ -25,10 +25,13 @@ Antarmuka web **sederhana, ringan, padat informasi, dan minim latensi** berbasis
 
 ```
 frontend/
+├── .dockerignore                 # Pengecualian build context Docker frontend
 ├── .env                          # Konfigurasi environment lokal (VITE_API_BASE_URL)
 ├── .env.example                  # Template konfigurasi environment
+├── Dockerfile                    # Multi-stage build Vite -> Nginx Alpine
 ├── eslint.config.js              # Konfigurasi ESLint (React Hooks & React Refresh)
 ├── index.html                    # Entry HTML aplikasi
+├── nginx.conf                    # Konfigurasi SPA & reverse proxy /api/ + SSE
 ├── package.json                  # Dependensi dan npm scripts
 ├── vite.config.js                # Konfigurasi Vite
 └── src/

@@ -34,6 +34,10 @@ Backend (Node.js + Express)
   Layanan API, engine Puppeteer CDP, EventEmitter/SSE, MySQL connection pool, migrasi database, Windows Task Scheduler scripts, dan test suite (`node --test`).
 - **[`frontend/`](./frontend/README.md):**
   Aplikasi web React 19 + Vite 8 dengan 4 tab utama (**Live Orderbook**, **Broker Summary**, **Riwayat & Ringkasan Orderbook**, **Trading Stockbit**) menggunakan Axios dan `EventSource` SSE.
+- **`browser/`:**
+  Image container Chromium interaktif + Xvfb + noVNC (`127.0.0.1:6080`) + Nginx CDP proxy (`:9222`) dengan profil persisten (`chrome_profile`).
+- **`docker/`, [`docker-compose.yml`](./docker-compose.yml), & [`docker-compose.dev.yml`](./docker-compose.dev.yml):**
+  Orkestrasi 4 service (`db`, `browser`, `backend`, `frontend`), skrip inisialisasi hak akses MySQL (`docker/mysql/99-grants.sh`), dan override mode hot-reload backend.
 
 ---
 
@@ -108,9 +112,11 @@ docker compose exec backend npm run capture:broksum
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
 ```
 
-### 3. Verifikasi & Pengujian
+---
+
+## 🧪 Verifikasi & Pengujian
 ```powershell
-# Unit & Feature test backend (149 test / 45 suite; pastikan MySQL aktif untuk test integrasi DB)
+# Unit & Feature test backend (152 test / 45 suite; pastikan MySQL aktif untuk test integrasi DB)
 cd backend
 npm test
 
@@ -134,7 +140,7 @@ npm run build
 | Reset Bersih DB | `npm run db:fresh` | Backup SQL otomatis lalu `DROP` & migrasi ulang database (tambahkan `-- --no-backup` untuk lewati backup) |
 | Streaming & Snapshot | `npm run stream:orderbook` / `npm run capture:orderbook` | Streaming Orderbook CDP WebSocket atau snapshot *on-demand* |
 | Broker Summary | `npm run capture:broksum` | Capture Broker Summary harian/historis (opsi: `-- --start=YYYY-MM-DD --end=YYYY-MM-DD --symbols=BBCA,BBRI`) |
-| Pengujian | `npm test` | Menjalankan seluruh 149 unit & feature test (45 suite) backend |
+| Pengujian | `npm test` | Menjalankan seluruh 152 unit & feature test (45 suite) backend |
 
 ### Frontend (`cd frontend`)
 
