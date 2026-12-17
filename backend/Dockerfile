@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim
+FROM node:26.13.1-bookworm-slim
 
 # Instal dumb-init, sertifikat TLS, dan mysql/mysqldump client untuk db:backup & db:fresh
 RUN apt-get update && apt-get install -y --no-install-recommends \
