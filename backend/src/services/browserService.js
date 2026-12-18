@@ -197,27 +197,105 @@ export function getBrowserConnectUrl(env = process.env) {
 }
 
 /**
+ * Memeriksa apakah hostname menunjuk ke loopback lokal (localhost / 127.0.0.1 / ::1).
+ *
+ * @param {string} hostname
+ * @returns {boolean}
+ */
+export function isLoopbackHost(hostname) {
+  const normalized = String(hostname || '').trim().toLowerCase();
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '::1' ||
+    normalized === '[::1]'
+  );
+}
+
+/**
+ * Menyelesaikan endpoint WebSocket CDP untuk browser remote (non-loopback) seperti container `browser`.
+ * Chrome remote debugging selalu mengembalikan `webSocketDebuggerUrl` berhost `127.0.0.1`, sehingga
+ * perlu di-rewrite agar host & port-nya sesuai dengan `browserURL` tujuan.
+ * Mengembalikan `null` untuk endpoint HTTP loopback agar perilaku connect native tetap identik.
+ *
+ * @param {string} browserURL
+ * @param {typeof fetch} [fetchFn=fetch]
+ * @returns {Promise<string|null>}
+ */
+export async function resolveRemoteBrowserWSEndpoint(browserURL, fetchFn = fetch) {
+  const trimmed = String(browserURL || '').trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('ws://') || trimmed.startsWith('wss://')) {
+    return trimmed;
+  }
+
+  let parsedTarget;
+  try {
+    parsedTarget = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (isLoopbackHost(parsedTarget.hostname)) {
+    return null;
+  }
+
+  const versionEndpoint = `${trimmed.replace(/\/+$/, '')}/json/version`;
+  let res;
+  try {
+    res = await fetchFn(versionEndpoint, { signal: AbortSignal.timeout(5000) });
+  } catch (err) {
+    throw new Error(`Gagal membaca ${versionEndpoint}: ${err.message}`);
+  }
+
+  if (!res || !res.ok) {
+    throw new Error(`Endpoint ${versionEndpoint} merespons HTTP ${res?.status ?? 'error'}`);
+  }
+
+  const info = await res.json().catch(() => null);
+  const rawWsUrl = info?.webSocketDebuggerUrl;
+  if (!rawWsUrl || typeof rawWsUrl !== 'string') {
+    throw new Error(`Endpoint ${versionEndpoint} tidak mengembalikan webSocketDebuggerUrl`);
+  }
+
+  const rewritten = new URL(rawWsUrl);
+  rewritten.protocol = parsedTarget.protocol === 'https:' ? 'wss:' : 'ws:';
+  rewritten.hostname = parsedTarget.hostname;
+  rewritten.port = parsedTarget.port;
+  return rewritten.toString();
+}
+
+/**
  * Membuka sesi browser dengan terhubung ke Chrome interaktif aktif via remote debugging.
  *
  * @param {Object} [options={}]
  * @param {string} [options.browserURL]
  * @param {import('puppeteer')} [options.puppeteerClient=puppeteer]
+ * @param {typeof fetch} [options.fetchFn=fetch]
  * @returns {Promise<{browser: import('puppeteer').Browser, isConnected: boolean}>}
  */
 export async function openBrowserSession({
   browserURL = getBrowserConnectUrl(),
   puppeteerClient = puppeteer,
+  fetchFn = fetch,
 } = {}) {
   const targetUrl =
     (typeof browserURL === 'string' && browserURL.trim()) ? browserURL.trim() : DEFAULT_CHROME_BROWSER_URL;
 
   console.log(`🔗 Menghubungkan ke Chrome interaktif via remote debugging: ${targetUrl}`);
-  const connectOptions =
-    targetUrl.startsWith('ws://') || targetUrl.startsWith('wss://')
-      ? { browserWSEndpoint: targetUrl, defaultViewport: null }
-      : { browserURL: targetUrl, defaultViewport: null };
 
   try {
+    let connectOptions;
+    if (targetUrl.startsWith('ws://') || targetUrl.startsWith('wss://')) {
+      connectOptions = { browserWSEndpoint: targetUrl, defaultViewport: null };
+    } else {
+      const wsEndpoint = await resolveRemoteBrowserWSEndpoint(targetUrl, fetchFn);
+      connectOptions = wsEndpoint
+        ? { browserWSEndpoint: wsEndpoint, defaultViewport: null }
+        : { browserURL: targetUrl, defaultViewport: null };
+    }
+
     const browser = await puppeteerClient.connect(connectOptions);
     return { browser, isConnected: true };
   } catch (err) {

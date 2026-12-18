@@ -34,6 +34,10 @@ Backend (Node.js + Express)
   Layanan API, engine Puppeteer CDP, EventEmitter/SSE, MySQL connection pool, migrasi database, Windows Task Scheduler scripts, dan test suite (`node --test`).
 - **[`frontend/`](./frontend/README.md):**
   Aplikasi web React 19 + Vite 8 dengan 4 tab utama (**Live Orderbook**, **Broker Summary**, **Riwayat & Ringkasan Orderbook**, **Trading Stockbit**) menggunakan Axios dan `EventSource` SSE.
+- **`browser/`:**
+  Image container Chromium interaktif + Xvfb + noVNC (`127.0.0.1:6080`) + Nginx CDP proxy (`:9222`) dengan profil persisten (`chrome_profile`).
+- **`docker/`, [`docker-compose.yml`](./docker-compose.yml), & [`docker-compose.dev.yml`](./docker-compose.dev.yml):**
+  Orkestrasi 4 service (`db`, `browser`, `backend`, `frontend`), skrip inisialisasi hak akses MySQL (`docker/mysql/99-grants.sh`), dan override mode hot-reload backend.
 
 ---
 
@@ -63,9 +67,56 @@ npm run dev
 ```
 Dashboard monitoring berjalan di `http://localhost:5173`.
 
-### 3. Verifikasi & Pengujian
+---
+
+## 🐳 Menjalankan via Docker Compose (Server Linux / VirtualBox VM / WSL2)
+
+Stack Docker bersifat *self-contained* berbasis Linux (`db`, `browser`, `backend`, `frontend`) sehingga berjalan identik di **Server Native Linux**, **VM Oracle VirtualBox**, maupun **WSL2**.
+
+### 1. Jalankan Seluruh Layanan
+```bash
+cp .env.example .env
+# Edit .env untuk mengisi MYSQL_ROOT_PASSWORD dan DB_PASSWORD
+docker compose up -d --build
+```
+- **Frontend Monitor:** `http://127.0.0.1:3000` *(default bind loopback `127.0.0.1`; pasang di belakang reverse proxy HTTPS + Auth pada VPS publik, atau ubah `FRONTEND_BIND_HOST=0.0.0.0` untuk akses LAN/VirtualBox)*
+- **Backend API & SSE:** `http://127.0.0.1:5000/api` *(default bind loopback `127.0.0.1`)*
+- **MySQL Host Port:** `127.0.0.1:3307` (dipetakan ke `3306` di container agar tidak bentrok dengan MySQL/Laragon lokal)
+- **Browser Interaktif (noVNC):** `http://127.0.0.1:6080`
+  - *VPS Linux publik:* biarkan `NOVNC_BIND_HOST=127.0.0.1` lalu buka melalui SSH tunnel `ssh -L 6080:127.0.0.1:6080 user@server`.
+  - *VirtualBox VM (akses dari host):* gunakan port forwarding VirtualBox ke `6080` atau set `NOVNC_BIND_HOST=0.0.0.0` (disarankan mengisi `VNC_PASSWORD`).
+
+### 2. Login Stockbit di Container Browser
+1. Buka `http://localhost:6080` di browser Anda untuk melihat jendela Chromium container (otomatis membuka `https://stockbit.com`), atau jalankan:
+   ```bash
+   docker compose exec backend npm run login
+   ```
+2. Login ke akun Stockbit Anda (termasuk OTP/2FA jika diminta). Profil Chromium disimpan permanen di volume `chrome_profile`.
+
+### 3. Menjalankan Script Backend & Mode Hot-Reload
+```bash
+# Jalankan unit & feature test di dalam container
+docker compose exec backend npm test
+
+# Backup, migrasi, & reset database
+docker compose exec backend npm run db:backup
+docker compose exec backend npm run db:migrate
+docker compose exec backend npm run db:fresh
+
+# Jalankan runner capture & streaming
+docker compose exec backend npm run stream:orderbook
+docker compose exec backend npm run capture:orderbook
+docker compose exec backend npm run capture:broksum
+
+# Mode development hot-reload backend (watch src/)
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+```
+
+---
+
+## 🧪 Verifikasi & Pengujian
 ```powershell
-# Unit & Feature test backend (149 test / 45 suite; pastikan MySQL aktif untuk test integrasi DB)
+# Unit & Feature test backend (152 test / 45 suite; pastikan MySQL aktif untuk test integrasi DB)
 cd backend
 npm test
 
@@ -89,7 +140,7 @@ npm run build
 | Reset Bersih DB | `npm run db:fresh` | Backup SQL otomatis lalu `DROP` & migrasi ulang database (tambahkan `-- --no-backup` untuk lewati backup) |
 | Streaming & Snapshot | `npm run stream:orderbook` / `npm run capture:orderbook` | Streaming Orderbook CDP WebSocket atau snapshot *on-demand* |
 | Broker Summary | `npm run capture:broksum` | Capture Broker Summary harian/historis (opsi: `-- --start=YYYY-MM-DD --end=YYYY-MM-DD --symbols=BBCA,BBRI`) |
-| Pengujian | `npm test` | Menjalankan seluruh 149 unit & feature test (45 suite) backend |
+| Pengujian | `npm test` | Menjalankan seluruh 152 unit & feature test (45 suite) backend |
 
 ### Frontend (`cd frontend`)
 

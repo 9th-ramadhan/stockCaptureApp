@@ -1,3 +1,6 @@
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -96,40 +99,45 @@ describe('AuthSessionTest (Unit)', () => {
       let spawnCall = null;
       let unrefCalled = false;
       let fetchCalls = 0;
+      const testProfileDir = path.join(os.tmpdir(), `chrome-stockbit-test-${Date.now()}`);
 
-      const result = await openInteractiveLoginSession({
-        browserURL: 'http://127.0.0.1:9222',
-        userDataDir: 'C:\\Temp\\ChromeStockbitTestProfile',
-        executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-        waitTimeoutMs: 1000,
-        pollIntervalMs: 5,
-        fetchFn: async () => {
-          fetchCalls++;
-          if (fetchCalls === 1) {
-            throw new Error('ECONNREFUSED');
-          }
-          return { ok: true, json: async () => ({ Browser: 'Chrome/131.0' }) };
-        },
-        spawnFn: (bin, args, opts) => {
-          spawnCall = { bin, args, opts };
-          return {
-            unref: () => {
-              unrefCalled = true;
-            },
-          };
-        },
-      });
+      try {
+        const result = await openInteractiveLoginSession({
+          browserURL: 'http://127.0.0.1:9222',
+          userDataDir: testProfileDir,
+          executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+          waitTimeoutMs: 1000,
+          pollIntervalMs: 5,
+          fetchFn: async () => {
+            fetchCalls++;
+            if (fetchCalls === 1) {
+              throw new Error('ECONNREFUSED');
+            }
+            return { ok: true, json: async () => ({ Browser: 'Chrome/131.0' }) };
+          },
+          spawnFn: (bin, args, opts) => {
+            spawnCall = { bin, args, opts };
+            return {
+              unref: () => {
+                unrefCalled = true;
+              },
+            };
+          },
+        });
 
-      assert.strictEqual(result.success, true);
-      assert.strictEqual(result.alreadyRunning, false);
-      assert.strictEqual(result.loginUrl, DEFAULT_STOCKBIT_LOGIN_URL);
-      assert.ok(spawnCall);
-      assert.strictEqual(spawnCall.bin, 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
-      assert.ok(spawnCall.args.includes('--remote-debugging-port=9222'));
-      assert.ok(spawnCall.args.includes('--user-data-dir=C:\\Temp\\ChromeStockbitTestProfile'));
-      assert.ok(spawnCall.args.includes(DEFAULT_STOCKBIT_LOGIN_URL));
-      assert.strictEqual(spawnCall.opts.detached, true);
-      assert.strictEqual(unrefCalled, true);
+        assert.strictEqual(result.success, true);
+        assert.strictEqual(result.alreadyRunning, false);
+        assert.strictEqual(result.loginUrl, DEFAULT_STOCKBIT_LOGIN_URL);
+        assert.ok(spawnCall);
+        assert.strictEqual(spawnCall.bin, 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
+        assert.ok(spawnCall.args.includes('--remote-debugging-port=9222'));
+        assert.ok(spawnCall.args.includes(`--user-data-dir=${testProfileDir}`));
+        assert.ok(spawnCall.args.includes(DEFAULT_STOCKBIT_LOGIN_URL));
+        assert.strictEqual(spawnCall.opts.detached, true);
+        assert.strictEqual(unrefCalled, true);
+      } finally {
+        await fs.rm(testProfileDir, { recursive: true, force: true }).catch(() => {});
+      }
     });
 
     it('harus membuka tab login baru dan memanggil disconnect (bukan close) saat Chrome interaktif sudah aktif', async () => {
@@ -178,6 +186,79 @@ describe('AuthSessionTest (Unit)', () => {
       assert.strictEqual(bringToFrontCalled, true);
       assert.strictEqual(disconnected, true);
       assert.strictEqual(closed, false);
+    });
+
+    it('harus me-rewrite webSocketDebuggerUrl saat terhubung ke browser container remote (http://browser:9222)', async () => {
+      let connectArgs = null;
+      let navigatedUrl = null;
+      let disconnected = false;
+
+      const fakePage = {
+        goto: async (url) => {
+          navigatedUrl = url;
+        },
+        bringToFront: async () => {},
+      };
+
+      const fakeBrowser = {
+        newPage: async () => fakePage,
+        disconnect: () => {
+          disconnected = true;
+        },
+      };
+
+      const result = await openInteractiveLoginSession({
+        browserURL: 'http://browser:9222',
+        fetchFn: async (url) => {
+          assert.strictEqual(url, 'http://browser:9222/json/version');
+          return {
+            ok: true,
+            json: async () => ({
+              webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/browser/remote-1',
+            }),
+          };
+        },
+        puppeteerClient: {
+          connect: async (opts) => {
+            connectArgs = opts;
+            return fakeBrowser;
+          },
+        },
+      });
+
+      assert.strictEqual(result.success, true);
+      assert.strictEqual(result.alreadyRunning, true);
+      assert.deepStrictEqual(connectArgs, {
+        browserWSEndpoint: 'ws://browser:9222/devtools/browser/remote-1',
+        defaultViewport: null,
+      });
+      assert.strictEqual(navigatedUrl, DEFAULT_STOCKBIT_LOGIN_URL);
+      assert.strictEqual(disconnected, true);
+    });
+
+    it('harus melempar error tanpa memanggil spawn saat target browser remote (http://browser:9222) tidak tersedia', async () => {
+      let spawnCalled = false;
+
+      await assert.rejects(
+        () =>
+          openInteractiveLoginSession({
+            browserURL: 'http://browser:9222',
+            fetchFn: async () => {
+              throw new Error('ECONNREFUSED');
+            },
+            spawnFn: () => {
+              spawnCalled = true;
+              return {};
+            },
+          }),
+        (err) => {
+          assert.match(err.message, /browser:9222/);
+          assert.match(err.message, /noVNC/i);
+          return true;
+        }
+      );
+
+      assert.strictEqual(spawnCalled, false);
     });
   });
 });

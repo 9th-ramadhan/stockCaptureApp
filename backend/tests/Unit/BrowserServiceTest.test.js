@@ -9,6 +9,8 @@ import {
   enableHeavyResourceBlocking,
   buildStaggeredDelays,
   getBrowserConnectUrl,
+  isLoopbackHost,
+  resolveRemoteBrowserWSEndpoint,
   openBrowserSession,
   setupScraperPage,
   closeBrowserSession,
@@ -121,6 +123,58 @@ describe('BrowserServiceTest (Unit)', () => {
 
       assert.deepStrictEqual(connectArgs, {
         browserURL: DEFAULT_CHROME_BROWSER_URL,
+        defaultViewport: null,
+      });
+      assert.strictEqual(result.browser, fakeBrowser);
+      assert.strictEqual(result.isConnected, true);
+    });
+
+    it('harus me-rewrite webSocketDebuggerUrl untuk endpoint remote container non-loopback', async () => {
+      let connectArgs = null;
+      const fakeBrowser = { disconnect() {} };
+
+      assert.strictEqual(isLoopbackHost('localhost'), true);
+      assert.strictEqual(isLoopbackHost('127.0.0.1'), true);
+      assert.strictEqual(isLoopbackHost('::1'), true);
+      assert.strictEqual(isLoopbackHost('browser'), false);
+      assert.strictEqual(isLoopbackHost('10.0.0.5'), false);
+
+      assert.strictEqual(await resolveRemoteBrowserWSEndpoint('http://127.0.0.1:9222'), null);
+      assert.strictEqual(
+        await resolveRemoteBrowserWSEndpoint('ws://browser:9222/devtools/browser/xyz'),
+        'ws://browser:9222/devtools/browser/xyz'
+      );
+
+      const rewritten = await resolveRemoteBrowserWSEndpoint('http://browser:9222', async (url) => {
+        assert.strictEqual(url, 'http://browser:9222/json/version');
+        return {
+          ok: true,
+          json: async () => ({
+            webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/browser/abc-123',
+          }),
+        };
+      });
+      assert.strictEqual(rewritten, 'ws://browser:9222/devtools/browser/abc-123');
+
+      const result = await openBrowserSession({
+        browserURL: 'http://browser:9222',
+        fetchFn: async () => ({
+          ok: true,
+          json: async () => ({
+            webSocketDebuggerUrl: 'ws://127.0.0.1:9223/devtools/browser/abc-123',
+          }),
+        }),
+        puppeteerClient: {
+          connect: async (opts) => {
+            connectArgs = opts;
+            return fakeBrowser;
+          },
+          launch: async () => ({}),
+        },
+      });
+
+      assert.deepStrictEqual(connectArgs, {
+        browserWSEndpoint: 'ws://browser:9222/devtools/browser/abc-123',
         defaultViewport: null,
       });
       assert.strictEqual(result.browser, fakeBrowser);
